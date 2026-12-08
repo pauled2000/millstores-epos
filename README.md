@@ -156,6 +156,33 @@ a successfully synchronised active catalogue and the promotion-aware basket API
 update deployed. Upgrade the store and this app together.
 Manual-price and unknown-barcode items are not supported in this step.
 
+## Automatic updates on tills
+
+`scripts\update-and-launch.ps1` is the recommended way to start EPOS on a till.
+On each start it fetches release tags from GitHub, and if a newer `v*` tag than
+the running checkout exists, checks it out, reinstalls with
+`pip install -e .`, and then launches the app. If the till is offline or the
+update fails, the current version launches unchanged; activity is logged to
+`update.log` in the repository folder.
+
+Till setup (once, after the Setup on Windows steps above):
+
+1. Clone this repository with `git clone`, not a copied folder, so tags can be
+   fetched.
+2. Create a shortcut in the till user's Startup folder (`shell:startup`) with
+   the target:
+
+   ```text
+   powershell.exe -ExecutionPolicy Bypass -File C:\Git\millstores-epos\scripts\update-and-launch.ps1
+   ```
+
+Releasing an update to every till is then: bump `__version__`, push a `v*` tag
+(for example `v0.4.2`), and restart EPOS on the tills. Tills only move between
+pushed release tags; they never run unreviewed branch tips. Use
+`-NoUpdate` to launch without checking for updates. Respect the deployment
+ordering notes above (deploy compatible central/store versions first) before
+pushing a tag that tills will adopt.
+
 ## Cash payments, sales and receipts
 
 **PAYMENT**, then **CASH**, always requests a fresh quote, even after a previous checkout

@@ -1,0 +1,209 @@
+from PySide6.QtCore import QThread, Qt, Signal
+from PySide6.QtWidgets import (
+    QAbstractItemView, QDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QPushButton, QScroller, QTableWidget, QTableWidgetItem, QVBoxLayout,
+)
+
+from .api import LookupError, SearchConcession, SearchPage, SearchProduct, search_concessions, search_products
+from .touch import edit_with_keyboard
+
+
+class SearchWorker(QThread):
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, base_url, token, mode, page, query, concession_id, parent=None):
+        super().__init__(parent)
+        self.base_url, self.token = base_url, token
+        self.mode, self.page, self.query, self.concession_id = mode, page, query, concession_id
+
+    def run(self):
+        try:
+            if self.mode == "concessions":
+                result = search_concessions(self.base_url, self.token, self.page)
+            else:
+                result = search_products(self.base_url, self.token, self.query, self.concession_id, self.page)
+            self.succeeded.emit(result)
+        except LookupError as exc:
+            self.failed.emit(str(exc))
+
+
+class PluDialog(QDialog):
+    def __init__(self, base_url: str, token: str, parent=None):
+        super().__init__(parent)
+        self.base_url, self.token = base_url, token
+        self.worker: SearchWorker | None = None
+        self.mode = "products"
+        self.page = 1
+        self.has_more = False
+        self.rows: list[SearchProduct | SearchConcession] = []
+        self.concession: SearchConcession | None = None
+        self.chosen: SearchProduct | None = None
+        self.setWindowTitle("PLU Enquiry")
+        self.resize(960, 680)
+        layout = QVBoxLayout(self)
+        self.concession_label = QLabel("Concession: All")
+        self.concession_label.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.concession_label)
+        filters = QHBoxLayout()
+        self.query = QLineEdit()
+        self.query.setMaxLength(100)
+        self.query.setPlaceholderText("Description or barcode")
+        self.keyboard = QPushButton("ENTER TEXT")
+        self.keyboard.clicked.connect(
+            lambda: edit_with_keyboard(self.query, self, title="PLU search"),
+        )
+        self.choose_concession = QPushButton("CHOOSE CONCESSION")
+        self.choose_concession.clicked.connect(self.open_concessions)
+        self.clear_concession = QPushButton("ALL")
+        self.clear_concession.clicked.connect(self.reset_concession)
+        filters.addWidget(self.query, 1)
+        for button in (self.keyboard, self.choose_concession, self.clear_concession):
+            filters.addWidget(button)
+        layout.addLayout(filters)
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Barcode", "Description", "Price", "Concession"])
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(48)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table.itemSelectionChanged.connect(self.update_buttons)
+        QScroller.grabGesture(self.table.viewport(), QScroller.ScrollerGestureType.TouchGesture)
+        layout.addWidget(self.table, 1)
+        self.status = QLabel("Enter a description or barcode, or choose a concession.")
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        actions = QHBoxLayout()
+        self.search = QPushButton("SEARCH")
+        self.previous = QPushButton("PREVIOUS")
+        self.next = QPushButton("NEXT")
+        self.accept_button = QPushButton("ACCEPT")
+        self.back = QPushButton("EXIT")
+        self.search.clicked.connect(lambda: self.load_page("products", 1))
+        self.query.returnPressed.connect(lambda: self.load_page("products", 1))
+        self.query.textChanged.connect(self.search_changed)
+        self.previous.clicked.connect(lambda: self.load_page(self.mode, self.page - 1))
+        self.next.clicked.connect(lambda: self.load_page(self.mode, self.page + 1))
+        self.accept_button.clicked.connect(self.choose)
+        self.back.clicked.connect(self.back_or_exit)
+        for button in (self.search, self.previous, self.next, self.accept_button, self.back):
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            actions.addWidget(button)
+        layout.addLayout(actions)
+        self.update_buttons()
+
+    def open_concessions(self):
+        self.load_page("concessions", 1)
+
+    def reset_concession(self):
+        self.concession = None
+        self.concession_label.setText("Concession: All")
+        self.mode = "products"
+        self.clear_results()
+        self.status.setText("Enter a description or barcode, or choose a concession.")
+
+    def search_changed(self):
+        if self.mode == "products":
+            self.clear_results()
+
+    def clear_results(self):
+        self.rows = []
+        self.has_more = False
+        self.page = 1
+        self.table.setRowCount(0)
+        self.update_buttons()
+
+    def load_page(self, mode: str, page: int):
+        if self.worker is not None:
+            return
+        query = self.query.text().strip()
+        if mode == "products" and not query and self.concession is None:
+            self.status.setText("Enter a description or barcode, or choose a concession.")
+            return
+        self.mode, self.page, self.has_more = mode, page, False
+        self.rows = []
+        self.table.setRowCount(0)
+        self.status.setText("Searching the store...")
+        self.worker = SearchWorker(
+            self.base_url, self.token, mode, page, query,
+            self.concession.id if self.concession is not None else None, self,
+        )
+        self.worker.succeeded.connect(self.show_results)
+        self.worker.failed.connect(self.status.setText)
+        self.worker.finished.connect(self.finished_search)
+        self.update_buttons()
+        self.worker.start()
+
+    def show_results(self, result: SearchPage):
+        self.rows, self.page, self.has_more = result.items, result.page, result.has_more
+        self.table.setRowCount(len(self.rows))
+        for index, row in enumerate(self.rows):
+            if isinstance(row, SearchProduct):
+                values = (row.barcode, row.description, f"£{row.selling_price:.2f}", row.concession_name)
+            else:
+                values = (str(row.id), row.name, "", "")
+            for column, value in enumerate(values):
+                self.table.setItem(index, column, QTableWidgetItem(value))
+        self.status.setText(
+            f"Page {self.page}. Select {'a concession' if self.mode == 'concessions' else 'an item'} and press ACCEPT."
+            if self.rows else "No results found."
+        )
+
+    def finished_search(self):
+        if self.worker is None:
+            self.status.setText("Search worker was lost unexpectedly. Contact admin.")
+            return
+        if self.status.text() == "Searching the store...":
+            self.status.setText("Search failed unexpectedly. Contact admin.")
+        self.worker.deleteLater()
+        self.worker = None
+        self.update_buttons()
+
+    def update_buttons(self):
+        idle = self.worker is None
+        for button in (self.search, self.keyboard, self.choose_concession, self.clear_concession):
+            button.setEnabled(idle)
+        self.query.setEnabled(idle)
+        self.previous.setEnabled(idle and self.page > 1)
+        self.next.setEnabled(idle and self.has_more)
+        self.accept_button.setEnabled(idle and 0 <= self.table.currentRow() < len(self.rows))
+        self.back.setText("REJECT" if self.mode == "concessions" else "EXIT")
+
+    def choose(self):
+        index = self.table.currentRow()
+        if self.worker is not None or not 0 <= index < len(self.rows):
+            return
+        item = self.rows[index]
+        if isinstance(item, SearchConcession):
+            self.concession = item
+            self.concession_label.setText(f"Concession: {item.name}")
+            self.mode = "products"
+            self.clear_results()
+            self.status.setText("Enter a description or barcode, or press SEARCH for this concession.")
+        else:
+            self.chosen = item
+            super().accept()
+
+    def back_or_exit(self):
+        if self.mode == "concessions" and self.worker is None:
+            self.mode = "products"
+            self.clear_results()
+            self.status.setText("Enter a description or barcode, or choose a concession.")
+        else:
+            self.reject()
+
+    def reject(self):
+        if self.worker is not None:
+            self.status.setText("Wait for the store search to finish before closing.")
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self.worker is not None:
+            event.ignore()
+            return
+        super().closeEvent(event)

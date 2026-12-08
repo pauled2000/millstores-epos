@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "millstores-epos"
+dynamic = ["version"]
+description = "Millstores EPOS basket pricing and cash sales"
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6>=6.8,<7",
+    "pywin32-ctypes>=0.2.3,<0.3; sys_platform == 'win32'",
+    "pywin32>=311,<400; sys_platform == 'win32'",
+    "requests>=2.32.4,<3",
+]
+
+[project.gui-scripts]
+millstores-epos = "millstores_epos.app:main"
+
+[tool.setuptools.packages.find]
+include = ["millstores_epos*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "millstores_epos.__version__"}

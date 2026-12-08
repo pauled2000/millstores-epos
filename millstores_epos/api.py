@@ -1,0 +1,436 @@
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import json
+from urllib.parse import urlsplit
+from uuid import UUID
+
+import requests
+
+
+MAX_RESPONSE_BYTES = 64 * 1024
+TILL_DISCOUNTS = {"pic": "NHS/PIC", "coach_party": "Coach Party"}
+CARRIER_BAG_BARCODE = "5024842200850"
+
+
+class LookupError(Exception):
+    """A safe, user-facing lookup failure."""
+
+
+class SaleRejected(LookupError):
+    def __init__(self, code: str, request_id: str):
+        messages = {
+            "price_changed": "Prices changed. Return any received cash and review checkout again.",
+            "insufficient_cash": "Cash received is less than the sale total.",
+            "age_verification_required": "The store requires an age check for this basket.",
+        }
+        super().__init__(messages.get(code, f"The store rejected the cash sale ({code}). Contact admin."))
+        self.code = code
+        self.request_id = request_id
+
+
+class LayawayRejected(LookupError):
+    def __init__(self, code: str, request_id: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.request_id = request_id
+
+
+def validate_layaway_reference(data: object) -> dict:
+    try:
+        if (
+            not isinstance(data, dict) or set(data) != {"id", "claim_id"}
+            or type(data["id"]) is not int or data["id"] <= 0
+            or not isinstance(data["claim_id"], str)
+        ):
+            raise ValueError
+        UUID(data["claim_id"])
+    except (ValueError, TypeError, KeyError) as exc:
+        raise LookupError("Invalid recalled layaway reference. Contact admin.") from exc
+    return data
+
+
+@dataclass(frozen=True)
+class Product:
+    barcode: str
+    description: str
+    selling_price: Decimal
+    reference: str
+    age_restricted: bool
+    concession_name: str
+
+
+@dataclass(frozen=True)
+class SearchProduct:
+    id: int
+    barcode: str
+    description: str
+    selling_price: Decimal
+    concession_id: int
+    concession_name: str
+
+
+@dataclass(frozen=True)
+class SearchConcession:
+    id: int
+    name: str
+
+
+@dataclass(frozen=True)
+class SearchPage:
+    page: int
+    has_more: bool
+    items: list[SearchProduct | SearchConcession]
+
+
+@dataclass(frozen=True)
+class BasketLine:
+    barcode: str
+    quantity: int
+    description: str
+    unit_price: Decimal
+    line_total: Decimal
+    concession_name: str
+    age_restricted: bool
+
+
+@dataclass(frozen=True)
+class AppliedPromotion:
+    name: str
+    discount: Decimal
+
+
+@dataclass(frozen=True)
+class TillDiscountLine:
+    barcode: str
+    quantity: int
+    percent: Decimal
+    discount: Decimal
+
+
+@dataclass(frozen=True)
+class TillDiscount:
+    mode: str
+    name: str
+    items: list[TillDiscountLine]
+    discount: Decimal
+
+
+@dataclass(frozen=True)
+class BasketQuote:
+    items: list[BasketLine]
+    total: Decimal
+    subtotal: Decimal
+    promotions: list[AppliedPromotion]
+    till_discount: TillDiscount | None = None
+
+
+def store_url(value: str) -> str:
+    try:
+        parsed = urlsplit(value.strip())
+        port = parsed.port
+    except ValueError as exc:
+        raise LookupError("Enter a valid HTTPS store address.") from exc
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in ("", "/")
+        or (port is not None and not 1 <= port <= 65535)
+    ):
+        raise LookupError("Enter an HTTPS store address without a path, username or password.")
+    return value.strip().rstrip("/")
+
+
+def validate_token(token: str) -> str:
+    if not token or not token.isascii() or any(char.isspace() for char in token):
+        raise LookupError("Enter a valid till credential.")
+    return token
+
+
+def parse_product(data: object, barcode: str) -> Product:
+    if not isinstance(data, dict):
+        raise LookupError("The store returned an invalid product.")
+    for field in ("barcode", "description", "selling_price", "reference", "concession_name"):
+        if not isinstance(data.get(field), str):
+            raise LookupError("The store returned an invalid product.")
+    if data["barcode"] != barcode or type(data.get("age_restricted")) is not bool:
+        raise LookupError("The store returned an invalid product.")
+    try:
+        price = Decimal(data["selling_price"])
+        if not price.is_finite() or price < 0 or price != price.quantize(Decimal("0.01")):
+            raise ValueError
+    except (InvalidOperation, ValueError) as exc:
+        raise LookupError("The store returned an invalid price.") from exc
+    return Product(
+        barcode=data["barcode"],
+        description=data["description"],
+        selling_price=price,
+        reference=data["reference"],
+        age_restricted=data["age_restricted"],
+        concession_name=data["concession_name"],
+    )
+
+
+def request_store(
+    base_url: str, token: str, endpoint: str, *, params=None, payload=None,
+    sale_request_id=None, layaway_request_id=None,
+):
+    base_url = store_url(base_url)
+    validate_token(token)
+    try:
+        request = requests.get if payload is None else requests.post
+        arguments = {"params": params} if payload is None else {"json": payload}
+        with request(
+            base_url + endpoint,
+            **arguments,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            timeout=(5, 15),
+            allow_redirects=False,
+            stream=True,
+        ) as response:
+            if response.status_code != 200 and sale_request_id is None and layaway_request_id is None:
+                messages = {
+                    400: "The store rejected the request. Check the basket.",
+                    401: "Till credential rejected. Check or replace the credential.",
+                    403: "Store access denied. Check HTTPS and store status.",
+                    404: ("PLU search is not available on this store. Deploy the updated store API."
+                          if endpoint in ("/api/v1/till/concessions/", "/api/v1/till/products/search/")
+                          else "Barcode not found or no longer available."),
+                    409: ("Barcode is assigned to multiple concessions. Contact admin."
+                          if payload is None else
+                          "The store could not price the basket: a barcode may be duplicated, "
+                          "a selected product may have changed, or promotions may be unavailable. "
+                          "Search again or contact admin."),
+                    503: "Store catalogue is not ready.",
+                }
+                raise LookupError(messages.get(
+                    response.status_code,
+                    f"Store returned HTTP {response.status_code}. Contact admin.",
+                ))
+            content = bytearray()
+            for chunk in response.iter_content(8192):
+                content.extend(chunk)
+                limit = 512 * 1024 if layaway_request_id is not None else (
+                    256 * 1024 if sale_request_id is not None else MAX_RESPONSE_BYTES
+                )
+                if len(content) > limit:
+                    raise LookupError("The store response is too large.")
+            try:
+                data = json.loads(content)
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise LookupError("The store returned invalid JSON.") from exc
+            if response.status_code != 200:
+                if (
+                    layaway_request_id is not None and isinstance(data, dict)
+                    and data.get("layaway_status") == "rejected"
+                    and data.get("request_id") == layaway_request_id
+                    and isinstance(data.get("error"), str)
+                    and data["error"].replace("_", "").isalpha()
+                    and isinstance(data.get("message"), str) and 0 < len(data["message"]) <= 1000
+                    and 400 <= response.status_code < 600
+                ):
+                    raise LayawayRejected(data["error"], layaway_request_id, data["message"])
+                if (
+                    isinstance(data, dict) and data.get("sale_status") == "rejected"
+                    and data.get("request_id") == sale_request_id
+                    and isinstance(data.get("error"), str)
+                    and data["error"].replace("_", "").isalpha()
+                    and 400 <= response.status_code < 600
+                ):
+                    raise SaleRejected(data["error"], sale_request_id)
+                raise LookupError(
+                    f"Store returned HTTP {response.status_code}. "
+                    f"{'Layaway' if layaway_request_id is not None else 'Sale'} status is unknown; retry recovery."
+                )
+    except requests.exceptions.SSLError as exc:
+        raise LookupError("Cannot verify the store's HTTPS certificate. Contact admin.") from exc
+    except requests.RequestException as exc:
+        raise LookupError("Cannot connect to the store. Check the network and try again.") from exc
+    return data
+
+
+def lookup_barcode(base_url: str, token: str, barcode: str) -> Product:
+    if not barcode or len(barcode) > 50:
+        raise LookupError("Enter a barcode of up to 50 characters.")
+    data = request_store(base_url, token, "/api/v1/till/barcode/", params={"barcode": barcode})
+    return parse_product(data, barcode)
+
+
+def parse_search_page(data: object, page: int, *, products: bool) -> SearchPage:
+    key = "products" if products else "concessions"
+    if (
+        not isinstance(data, dict) or type(data.get("page")) is not int or data["page"] != page
+        or type(data.get("has_more")) is not bool or not isinstance(data.get(key), list)
+        or len(data[key]) > 20 or (data["has_more"] and len(data[key]) != 20)
+    ):
+        raise LookupError("The store returned invalid PLU search results.")
+    items: list[SearchProduct | SearchConcession] = []
+    for row in data[key]:
+        if (
+            not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] <= 0
+        ):
+            raise LookupError("The store returned invalid PLU search results.")
+        if not products:
+            if not isinstance(row.get("name"), str) or not row["name"] or len(row["name"]) > 50:
+                raise LookupError("The store returned invalid PLU search results.")
+            items.append(SearchConcession(row["id"], row["name"]))
+            continue
+        if (
+            not isinstance(row.get("barcode"), str) or not 1 <= len(row["barcode"]) <= 50
+            or row["barcode"].startswith("999")
+            or not isinstance(row.get("description"), str) or len(row["description"]) > 120
+            or type(row.get("concession_id")) is not int or row["concession_id"] <= 0
+            or not isinstance(row.get("concession_name"), str) or not row["concession_name"]
+            or len(row["concession_name"]) > 50 or not isinstance(row.get("selling_price"), str)
+        ):
+            raise LookupError("The store returned invalid PLU search results.")
+        try:
+            price = Decimal(row["selling_price"])
+            if not price.is_finite() or price < 0 or price != price.quantize(Decimal("0.01")):
+                raise ValueError
+        except (InvalidOperation, ValueError) as exc:
+            raise LookupError("The store returned invalid PLU search results.") from exc
+        items.append(SearchProduct(
+            row["id"], row["barcode"], row["description"], price,
+            row["concession_id"], row["concession_name"],
+        ))
+    return SearchPage(page, data["has_more"], items)
+
+
+def search_concessions(base_url: str, token: str, page: int) -> SearchPage:
+    data = request_store(base_url, token, "/api/v1/till/concessions/", params={"page": page})
+    return parse_search_page(data, page, products=False)
+
+
+def search_products(base_url: str, token: str, query: str, concession_id: int | None, page: int) -> SearchPage:
+    params = {"q": query, "page": page}
+    if concession_id is not None:
+        params["concession"] = concession_id
+    data = request_store(base_url, token, "/api/v1/till/products/search/", params=params)
+    return parse_search_page(data, page, products=True)
+
+
+def quote_basket(base_url: str, token: str, items: list[dict], *, discount: str | None = None) -> BasketQuote:
+    if discount is not None and discount not in TILL_DISCOUNTS:
+        raise LookupError("Select PIC or Coach Party discount.")
+    payload: dict = {"items": items}
+    if discount is not None:
+        payload["discount"] = discount
+    data = request_store(
+        base_url, token, "/api/v1/till/basket/quote/", payload=payload,
+    )
+    return parse_basket_quote(data, items, discount=discount)
+
+
+def parse_basket_quote(data: object, items: list[dict], *, discount: str | None = None) -> BasketQuote:
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise LookupError("The store returned an invalid basket quote.")
+    lines = []
+    try:
+        if (
+            len(data["items"]) != len(items)
+            or not isinstance(data.get("total"), str)
+            or not isinstance(data.get("subtotal"), str)
+            or not isinstance(data.get("promotions"), list)
+        ):
+            raise ValueError
+        for expected, line in zip(items, data["items"]):
+            if (
+                not isinstance(line, dict)
+                or line.get("barcode") != expected["barcode"]
+                or type(line.get("quantity")) is not int
+                or line["quantity"] != expected["quantity"]
+                or not all(isinstance(line.get(field), str) for field in (
+                    "description", "concession_name", "unit_price", "line_total",
+                ))
+                or type(line.get("age_restricted")) is not bool
+            ):
+                raise ValueError
+            price = Decimal(line["unit_price"])
+            line_total = Decimal(line["line_total"])
+            if (
+                not price.is_finite() or not line_total.is_finite()
+                or price < 0 or price != price.quantize(Decimal("0.01"))
+                or line_total != price * line["quantity"]
+            ):
+                raise ValueError
+            lines.append(BasketLine(
+                line["barcode"], line["quantity"], line["description"], price,
+                line_total, line["concession_name"], line["age_restricted"],
+            ))
+        subtotal = Decimal(data["subtotal"])
+        total = Decimal(data["total"])
+        promotions = []
+        for promotion in data["promotions"]:
+            if (
+                not isinstance(promotion, dict)
+                or not isinstance(promotion.get("name"), str)
+                or not promotion["name"]
+                or not isinstance(promotion.get("discount"), str)
+            ):
+                raise ValueError
+            amount = Decimal(promotion["discount"])
+            if not amount.is_finite() or amount <= 0 or amount != amount.quantize(Decimal("0.01")):
+                raise ValueError
+            promotions.append(AppliedPromotion(promotion["name"], amount))
+        till_discount = parse_till_discount(data.get("till_discount"), discount, lines)
+        till_savings = till_discount.discount if till_discount is not None else Decimal("0.00")
+        if (
+            not subtotal.is_finite() or not total.is_finite() or total < 0
+            or subtotal != sum((line.line_total for line in lines), Decimal("0.00"))
+            or total != subtotal - sum((p.discount for p in promotions), Decimal("0.00")) - till_savings
+        ):
+            raise ValueError
+    except (ValueError, KeyError, InvalidOperation) as exc:
+        raise LookupError("The store returned an invalid basket quote.") from exc
+    return BasketQuote(lines, total, subtotal, promotions, till_discount)
+
+
+def parse_till_discount(data: object, mode: str | None, lines: list[BasketLine]) -> TillDiscount | None:
+    if mode is None:
+        if data is not None:
+            raise ValueError
+        return None
+    if (
+        not isinstance(data, dict) or data.get("mode") != mode
+        or data.get("name") != TILL_DISCOUNTS[mode]
+        or not isinstance(data.get("items"), list)
+        or not isinstance(data.get("discount"), str)
+    ):
+        raise ValueError
+    by_barcode = {line.barcode: line for line in lines}
+    seen = set()
+    result = []
+    for item in data["items"]:
+        if (
+            not isinstance(item, dict) or not isinstance(item.get("barcode"), str)
+            or item["barcode"] not in by_barcode or item["barcode"] in seen
+            or item["barcode"] == CARRIER_BAG_BARCODE
+            or type(item.get("quantity")) is not int
+            or not 1 <= item["quantity"] <= by_barcode[item["barcode"]].quantity
+            or not isinstance(item.get("percent"), str)
+            or not isinstance(item.get("discount"), str)
+        ):
+            raise ValueError
+        percent = Decimal(item["percent"])
+        amount = Decimal(item["discount"])
+        if (
+            not percent.is_finite() or not 0 < percent <= 100
+            or percent != percent.quantize(Decimal("0.01"))
+            or not amount.is_finite() or amount <= 0
+        ):
+            raise ValueError
+        expected = (by_barcode[item["barcode"]].unit_price * item["quantity"] * percent / 100).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP,
+        )
+        if amount != expected:
+            raise ValueError
+        seen.add(item["barcode"])
+        result.append(TillDiscountLine(item["barcode"], item["quantity"], percent, amount))
+    total = Decimal(data["discount"])
+    if not total.is_finite() or total != sum((item.discount for item in result), Decimal("0.00")):
+        raise ValueError
+    return TillDiscount(mode, data["name"], result, total)

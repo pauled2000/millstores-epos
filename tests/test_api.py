@@ -4,7 +4,10 @@ from unittest.mock import patch
 
 import requests
 
-from millstores_epos.api import LookupError, lookup_barcode, quote_basket, search_concessions, search_products
+from millstores_epos.api import (
+    LookupError, login_badge, lookup_barcode, quote_basket, search_concessions, search_products,
+    update_staff_session,
+)
 
 
 PRODUCT = {
@@ -38,16 +41,62 @@ class LookupTests(unittest.TestCase):
     def lookup(self):
         return lookup_barcode("https://store.example", "till.token", "000123")
 
+    @patch("millstores_epos.api.requests.post")
+    def test_badge_login_posts_to_store_and_validates_staff_response(self, post):
+        data = {"id": 42, "employee_number": "0001", "first_name": "Alex", "last_name": "Smith", "user_level": 3}
+        post.return_value = Response(content=json.dumps(data).encode())
+        user = login_badge("https://store.example", "till.token", "000023")
+        self.assertEqual((user.id, user.first_name, user.employee_number), (42, "Alex", "0001"))
+        self.assertEqual(post.call_args.args[0], "https://store.example/api/v1/till/login/")
+        self.assertEqual(post.call_args.kwargs["json"], {"barcode": "000023"})
+        self.assertFalse(post.call_args.kwargs["allow_redirects"])
+        for change in ({"id": True}, {"user_level": 4}, {"first_name": ""}, {"employee_number": 12}):
+            post.return_value = Response(content=json.dumps({**data, **change}).encode())
+            with self.subTest(change=change), self.assertRaisesRegex(LookupError, "invalid staff"):
+                login_badge("https://store.example", "till.token", "000023")
+        for status, text in ((422, "Badge not recognised"), (404, "Deploy the updated store API")):
+            post.return_value = Response(status)
+            with self.subTest(status=status), self.assertRaisesRegex(LookupError, text):
+                login_badge("https://store.example", "till.token", "000023")
+        post.reset_mock()
+        with self.assertRaisesRegex(LookupError, "valid staff badge"):
+            login_badge("https://store.example", "till.token", "x" * 51)
+        post.assert_not_called()
+
+    @patch("millstores_epos.api.requests.post")
+    def test_staff_session_is_validated_and_sent_only_as_a_header(self, post):
+        session = "6182ee47-a45b-472f-a32c-dcb479090339.secret"
+        data = {
+            "id": 42, "employee_number": "0001", "first_name": "Alex", "last_name": "Smith",
+            "user_level": 3, "staff_session": session,
+        }
+        post.return_value = Response(content=json.dumps(data).encode())
+        user = login_badge("https://store.example", "till.token", "badge")
+        self.assertEqual(user.staff_session, session)
+        self.assertNotIn(session, repr(user))
+        post.return_value = Response(content=b'{"status":"active"}')
+        update_staff_session("https://store.example", "till.token", session)
+        self.assertEqual(post.call_args.kwargs["headers"]["X-Staff-Session"], session)
+        self.assertNotIn(session, str(post.call_args.kwargs["json"]))
+        post.return_value = Response(content=b'{"status":"logged_out"}')
+        update_staff_session("https://store.example", "till.token", session, logout=True)
+        self.assertTrue(post.call_args.args[0].endswith("/session/logout/"))
+        for invalid in ("not-a-session", "6182ee47-a45b-472f-a32c-dcb479090339.", session + "\n"):
+            post.return_value = Response(content=json.dumps({**data, "staff_session": invalid}).encode())
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(LookupError, "invalid staff session"):
+                login_badge("https://store.example", "till.token", "badge")
+
     @patch("millstores_epos.api.requests.get")
     def test_plu_search_parses_results_and_uses_existing_https_authentication(self, get):
         data = {"page": 1, "has_more": False, "products": [
             {"id": 20, "barcode": "000123", "description": "Blue Product", "selling_price": "12.50",
-             "concession_id": 10, "concession_name": "Brand"},
+             "concession_id": 10, "concession_name": "Brand", "reference": "REF"},
         ]}
         get.return_value = Response(content=json.dumps(data).encode())
         page = search_products("https://store.example", "till.token", "blue", 10, 1)
         self.assertEqual(page.items[0].barcode, "000123")
         self.assertEqual(page.items[0].id, 20)
+        self.assertEqual(page.items[0].reference, "REF")
         self.assertEqual(str(page.items[0].selling_price), "12.50")
         self.assertEqual(get.call_args.kwargs["params"], {"q": "blue", "concession": 10, "page": 1})
         self.assertFalse(get.call_args.kwargs["allow_redirects"])

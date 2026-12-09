@@ -29,9 +29,10 @@ class SearchWorker(QThread):
 
 
 class PluDialog(QDialog):
-    def __init__(self, base_url: str, token: str, parent=None):
+    def __init__(self, base_url: str, token: str, parent=None, *, read_only=False):
         super().__init__(parent)
         self.base_url, self.token = base_url, token
+        self.read_only = read_only
         self.worker: SearchWorker | None = None
         self.mode = "products"
         self.page = 1
@@ -39,7 +40,7 @@ class PluDialog(QDialog):
         self.rows: list[SearchProduct | SearchConcession] = []
         self.concession: SearchConcession | None = None
         self.chosen: SearchProduct | None = None
-        self.setWindowTitle("PLU Enquiry")
+        self.setWindowTitle("Stock Enquiry" if read_only else "PLU Enquiry")
         self.resize(960, 680)
         layout = QVBoxLayout(self)
         self.concession_label = QLabel("Concession: All")
@@ -61,8 +62,11 @@ class PluDialog(QDialog):
         for button in (self.keyboard, self.choose_concession, self.clear_concession):
             filters.addWidget(button)
         layout.addLayout(filters)
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["Barcode", "Description", "Price", "Concession"])
+        self.table = QTableWidget(0, 5 if read_only else 4)
+        self.table.setHorizontalHeaderLabels(
+            ["Barcode", "Description", "Price", "Concession", "Reference"]
+            if read_only else ["Barcode", "Description", "Price", "Concession"]
+        )
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -73,6 +77,10 @@ class PluDialog(QDialog):
         self.table.itemSelectionChanged.connect(self.update_buttons)
         QScroller.grabGesture(self.table.viewport(), QScroller.ScrollerGestureType.TouchGesture)
         layout.addWidget(self.table, 1)
+        if self.read_only:
+            note = QLabel("Catalogue enquiry only: stock quantities are not available.")
+            note.setWordWrap(True)
+            layout.addWidget(note)
         self.status = QLabel("Enter a description or barcode, or choose a concession.")
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
@@ -144,14 +152,20 @@ class PluDialog(QDialog):
         for index, row in enumerate(self.rows):
             if isinstance(row, SearchProduct):
                 values = (row.barcode, row.description, f"£{row.selling_price:.2f}", row.concession_name)
+                if self.read_only:
+                    values += (row.reference if row.reference is not None else "Unavailable",)
             else:
                 values = (str(row.id), row.name, "", "")
             for column, value in enumerate(values):
                 self.table.setItem(index, column, QTableWidgetItem(value))
-        self.status.setText(
-            f"Page {self.page}. Select {'a concession' if self.mode == 'concessions' else 'an item'} and press ACCEPT."
-            if self.rows else "No results found."
-        )
+        if not self.rows:
+            self.status.setText("No results found.")
+        elif self.read_only and self.mode == "products":
+            self.status.setText(f"Page {self.page}.")
+        else:
+            self.status.setText(
+                f"Page {self.page}. Select {'a concession' if self.mode == 'concessions' else 'an item'} and press ACCEPT."
+            )
 
     def finished_search(self):
         if self.worker is None:
@@ -170,7 +184,11 @@ class PluDialog(QDialog):
         self.query.setEnabled(idle)
         self.previous.setEnabled(idle and self.page > 1)
         self.next.setEnabled(idle and self.has_more)
-        self.accept_button.setEnabled(idle and 0 <= self.table.currentRow() < len(self.rows))
+        index = self.table.currentRow()
+        self.accept_button.setEnabled(
+            idle and 0 <= index < len(self.rows)
+            and (not self.read_only or isinstance(self.rows[index], SearchConcession))
+        )
         self.back.setText("REJECT" if self.mode == "concessions" else "EXIT")
 
     def choose(self):
@@ -184,7 +202,7 @@ class PluDialog(QDialog):
             self.mode = "products"
             self.clear_results()
             self.status.setText("Enter a description or barcode, or press SEARCH for this concession.")
-        else:
+        elif not self.read_only:
             self.chosen = item
             super().accept()
 

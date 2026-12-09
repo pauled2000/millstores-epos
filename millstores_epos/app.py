@@ -1,30 +1,68 @@
 import sys
+import time
 from copy import deepcopy
 from decimal import Decimal
 
-from PySide6.QtCore import QThread, Qt, Signal
+from PySide6.QtCore import QEvent, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QFont, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QListWidget, QMainWindow, QMessageBox,
-    QPushButton, QScrollArea, QScroller, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QPushButton, QScrollArea, QScroller, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from . import __version__
 from .api import (
     BasketQuote, CARRIER_BAG_BARCODE, LayawayRejected, LookupError,
-    SaleRejected, parse_basket_quote, quote_basket,
+    SaleRejected, StaffUser, login_badge, parse_basket_quote, quote_basket, update_staff_session,
 )
 from .connection_store import ConnectionStore, ConnectionStoreError
-from .touch import NumericKeypad, ScanLineEdit, edit_with_keyboard
+from .touch import NumericKeypad, ScanLineEdit, TouchKeyboard, edit_with_keyboard
 from .plu import PluDialog
 from .receipt_printer import ReceiptPrintError, logo_image, print_receipt
+from .reports import InvoiceDialog, TotalsDialog
 from .sales import MAX_MONEY, SaleReceipt, SaleStore, SaleStoreError, cash_amount, pending_sale, record_sale
 from .sales import quote_data
 from .layaways import (
     Layaway, active_reference, check_connection, list_layaways, parse_layaway,
     pending_action, perform_action, quote_changes, saved_quote, validate_state,
 )
+
+
+class LoginWorker(QThread):
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, base_url, token, barcode, parent=None):
+        super().__init__(parent)
+        self.base_url, self.token, self.barcode = base_url, token, barcode
+
+    def run(self):
+        try:
+            self.succeeded.emit(login_badge(self.base_url, self.token, self.barcode))
+        except LookupError as exc:
+            self.failed.emit(str(exc))
+        finally:
+            self.barcode = ""
+            self.token = ""
+
+
+class StaffSessionWorker(QThread):
+    failed = Signal(str)
+
+    def __init__(self, base_url, token, staff_session, *, logout=False, parent=None):
+        super().__init__(parent)
+        self.base_url, self.token, self.staff_session = base_url, token, staff_session
+        self.logout = logout
+
+    def run(self):
+        try:
+            update_staff_session(self.base_url, self.token, self.staff_session, logout=self.logout)
+        except LookupError as exc:
+            self.failed.emit(str(exc))
+        finally:
+            self.token = ""
+            self.staff_session = ""
 
 
 class QuoteWorker(QThread):
@@ -403,6 +441,13 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.worker: QThread | None = None
+        self.login_worker: LoginWorker | None = None
+        self.operator: StaffUser | None = None
+        self.staff_workers: set[StaffSessionWorker] = set()
+        self.session_origin: tuple[str, str] | None = None
+        self.idle_dialog: QDialog | None = None
+        self.login_result: StaffUser | None = None
+        self.login_error = ""
         self.items = []
         self.discount = None
         self.last_quote: BasketQuote | None = None
@@ -446,16 +491,31 @@ class MainWindow(QMainWindow):
             QScrollBar:horizontal { height: 40px; }
             QTabBar::tab { min-height: 44px; min-width: 150px; }
         """)
-        container = QWidget()
-        self.setCentralWidget(container)
-        layout = QVBoxLayout(container)
+        self.screen = QStackedWidget()
+        self.setCentralWidget(self.screen)
+        self.login_page = QWidget()
+        self.screen.addWidget(self.login_page)
+        self.menu_page = QWidget()
+        self.screen.addWidget(self.menu_page)
+        self.till_page = QWidget()
+        self.screen.addWidget(self.till_page)
+        layout = QVBoxLayout(self.till_page)
         layout.setContentsMargins(8, 8, 8, 8)
         header = QHBoxLayout()
         self.program_label = QLabel("Till - SALE")
         self.program_label.setFont(QFont("Century Gothic", 18, QFont.Weight.Bold))
         header.addWidget(self.program_label)
         header.addStretch()
-        header.addWidget(QLabel("TEST TILL - staff login not yet available"))
+        self.operator_label = QLabel()
+        self.operator_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.operator_label.setMaximumWidth(260)
+        header.addWidget(self.operator_label)
+        self.logout_button = QPushButton("Log out")
+        self.logout_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.logout_button.clicked.connect(self.logout)
+        self.menu_button = QPushButton("Back to menu")
+        self.menu_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.menu_button.clicked.connect(self.show_menu)
         self.version_label = QLabel(f"v{__version__}")
         header.addWidget(self.version_label)
         layout.addLayout(header)
@@ -467,6 +527,7 @@ class MainWindow(QMainWindow):
         self.pages.addTab(basket_page, "Till")
         tools_page = QWidget()
         tools_layout = QVBoxLayout(tools_page)
+        tools_layout.addWidget(self.menu_button)
         tools_scroll = QScrollArea()
         tools_scroll.setWidgetResizable(True)
         tools_scroll.setWidget(tools_page)
@@ -666,20 +727,398 @@ class MainWindow(QMainWindow):
             self.recover_sale_button, self.discard_sale_button,
             self.recover_layaway_button, self.discard_layaway_button,
             self.cancel_layaway_button, self.details_button,
-            self.remove_button, self.refresh_button, self.checkout_button, self.exit_button,
+            self.remove_button, self.refresh_button, self.checkout_button, self.logout_button, self.exit_button,
         )):
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             tools.addWidget(button, index // 2, index % 2)
         tools_layout.addLayout(tools)
         tools_layout.addStretch()
+        self.build_login_page()
+        self.build_menu_page()
         self.load_connection()
         self.load_sales_state()
         self.load_layaways()
         self.set_busy(False)
         self.focus_barcode()
+        self.last_activity = time.monotonic()
+        application = QApplication.instance()
+        if application is None:
+            raise RuntimeError("The EPOS window requires a QApplication.")
+        application.installEventFilter(self)
+        self.idle_timer = QTimer(self)
+        self.idle_timer.timeout.connect(self.check_idle)
+        self.idle_timer.start(1000)
+        self.staff_timer = QTimer(self)
+        self.staff_timer.timeout.connect(self.refresh_staff_session)
+        self.staff_timer.start(60000)
+
+    def eventFilter(self, watched, event):
+        if self.operator is not None and event.type() in (
+            QEvent.Type.KeyPress, QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove,
+            QEvent.Type.Wheel, QEvent.Type.TouchBegin, QEvent.Type.TouchUpdate,
+        ):
+            self.last_activity = time.monotonic()
+        return super().eventFilter(watched, event)
+
+    def check_idle(self):
+        if self.operator is None or time.monotonic() - self.last_activity < 300:
+            return
+        if (
+            self.worker is not None or self.items or self.pending_cash_sale is not None
+            or self.sales_state_error or self.layaway_state_error
+            or self.layaway_state["pending"] is not None or self.layaway_state["active"] is not None
+            or self.till_mode != "sale" or self.barcode.text() or self.barcode.rejecting_scan
+            or self.checkout_requested or self.payment_requested or self.adding_product
+        ):
+            return
+        modal = QApplication.activeModalWidget()
+        if modal is not None:
+            dialog = self.idle_dialog
+            if dialog is None or getattr(dialog, "worker", None) is not None:
+                return
+            if isinstance(modal, TouchKeyboard) and modal.parentWidget() is dialog:
+                modal.reject()
+                return
+            if modal is not dialog:
+                return
+            dialog.reject()
+            if QApplication.activeModalWidget() is modal:
+                return
+        self.logout()
+        if self.operator is None:
+            self.login_status.setText("Logged out after five minutes of inactivity. Scan your badge to sign in.")
 
     def focus_barcode(self):
-        self.barcode.setFocus()
+        if self.screen.currentWidget() is self.login_page:
+            self.login_input.setFocus()
+        elif self.screen.currentWidget() is self.till_page:
+            self.barcode.setFocus()
+        else:
+            self.menu_page.setFocus()
+
+    def build_menu_page(self):
+        self.menu_page.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        layout = QVBoxLayout(self.menu_page)
+        layout.setContentsMargins(12, 12, 12, 12)
+        header = QHBoxLayout()
+        heading = QLabel("Menu")
+        heading.setFont(QFont("Century Gothic", 18, QFont.Weight.Bold))
+        header.addWidget(heading)
+        header.addStretch()
+        self.menu_operator_label = QLabel()
+        self.menu_operator_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.menu_operator_label.setMaximumWidth(260)
+        header.addWidget(self.menu_operator_label)
+        header.addWidget(QLabel(f"v{__version__}"))
+        layout.addLayout(header)
+        grid = QGridLayout()
+        grid.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.menu_till_button = QPushButton("Till")
+        self.menu_till_button.clicked.connect(self.open_till)
+        self.menu_stock_button = QPushButton("Stock")
+        self.menu_stock_button.clicked.connect(self.open_stock)
+        self.menu_invoice_button = QPushButton("Invoices")
+        self.menu_invoice_button.clicked.connect(self.open_invoices)
+        self.menu_totals_button = QPushButton("Totals")
+        self.menu_totals_button.clicked.connect(lambda: self.open_totals("till"))
+        self.menu_grand_totals_button = QPushButton("Grand Totals")
+        self.menu_grand_totals_button.clicked.connect(lambda: self.open_totals("store"))
+        self.menu_future_buttons = [
+            self.menu_invoice_button, self.menu_totals_button, self.menu_grand_totals_button,
+        ]
+        buttons = {
+            "Till": self.menu_till_button, "Invoices": self.menu_invoice_button,
+            "Totals": self.menu_totals_button, "Grand Totals": self.menu_grand_totals_button,
+            "Stock": self.menu_stock_button,
+        }
+        for index, label in enumerate(("Till", "Invoices", "Totals", "Grand Totals", "Stock")):
+            button = buttons[label]
+            button.setFont(QFont("Century Gothic", 24))
+            button.setStyleSheet(
+                "font-size: 28px; min-width: 252px; max-width: 252px; "
+                "min-height: 252px; max-height: 252px;"
+            )
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            if label not in ("Till", "Stock"):
+                button.setEnabled(False)
+            grid.addWidget(button, index // 3, index % 3)
+        layout.addLayout(grid, 1)
+        self.menu_status = QLabel()
+        self.menu_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.menu_status.setWordWrap(True)
+        layout.addWidget(self.menu_status)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        self.menu_logout_button = QPushButton("Logout")
+        self.menu_logout_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.menu_logout_button.setStyleSheet(
+            "background-color: #ff8080; font-size: 24px; min-width: 196px; max-width: 196px; "
+            "min-height: 68px; max-height: 68px;"
+        )
+        self.menu_logout_button.clicked.connect(self.logout)
+        actions.addWidget(self.menu_logout_button)
+        layout.addLayout(actions)
+
+    def show_menu(self):
+        if self.operator is None:
+            return
+        if self.worker is not None:
+            self.status.setText("Please wait for the current operation before returning to the menu.")
+            return
+        if self.screen.currentWidget() is self.till_page and (self.barcode.text() or self.barcode.rejecting_scan):
+            self.status.setText("Complete or clear the barcode entry before returning to the menu.")
+            return
+        message = (
+            "Return to Till to complete, void or hold the transaction and resolve any recovery before logging out."
+            if (self.items or self.pending_cash_sale is not None or self.layaway_state["pending"] is not None
+                or self.layaway_state["active"] is not None or self.till_mode != "sale")
+            else ""
+        )
+        if self.operator.staff_session is None:
+            message += " Staff reports require the updated store API."
+        elif self.session_origin != (self.url.text(), self.token.text()):
+            message += " Restore the original store connection or log out and scan your badge again."
+        self.menu_status.setText(message.strip())
+        self.update_report_buttons()
+        self.screen.setCurrentWidget(self.menu_page)
+        self.focus_barcode()
+
+    def open_till(self):
+        if self.operator is None:
+            return
+        self.screen.setCurrentWidget(self.till_page)
+        self.focus_barcode()
+
+    def open_stock(self):
+        if self.operator is None or self.worker is not None:
+            return
+        dialog = PluDialog(self.url.text(), self.token.text(), self, read_only=True)
+        self.idle_dialog = dialog
+        dialog.exec()
+        self.idle_dialog = None
+        dialog.deleteLater()
+        self.focus_barcode()
+
+    def update_report_buttons(self):
+        available = (
+            self.operator is not None and self.operator.staff_session is not None
+            and self.session_origin == (self.url.text(), self.token.text())
+        )
+        self.menu_invoice_button.setEnabled(available)
+        manager = available and self.operator is not None and self.operator.user_level >= 3
+        self.menu_totals_button.setEnabled(manager)
+        self.menu_grand_totals_button.setEnabled(manager)
+        for button in self.menu_future_buttons:
+            button.setToolTip("" if button.isEnabled() else "A store staff session and the required permission are needed.")
+
+    def open_invoices(self):
+        if not self.menu_invoice_button.isEnabled() or self.operator is None or self.operator.staff_session is None:
+            return
+        dialog = InvoiceDialog(self.url.text(), self.token.text(), self.operator.staff_session, self)
+        self.idle_dialog = dialog
+        dialog.exec()
+        self.idle_dialog = None
+        dialog.deleteLater()
+        self.focus_barcode()
+
+    def open_totals(self, scope):
+        button = self.menu_totals_button if scope == "till" else self.menu_grand_totals_button
+        if not button.isEnabled() or self.operator is None or self.operator.staff_session is None:
+            return
+        dialog = TotalsDialog(self.url.text(), self.token.text(), self.operator.staff_session, scope, self)
+        self.idle_dialog = dialog
+        dialog.exec()
+        self.idle_dialog = None
+        dialog.deleteLater()
+        self.focus_barcode()
+
+    def build_login_page(self):
+        layout = QVBoxLayout(self.login_page)
+        layout.addStretch()
+        heading = QLabel("STAFF LOGIN")
+        heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        heading.setFont(QFont("Century Gothic", 26, QFont.Weight.Bold))
+        layout.addWidget(heading)
+        prompt = QLabel("Scan your staff badge to sign in")
+        prompt.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(prompt)
+        self.login_input = ScanLineEdit()
+        self.login_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.login_input.setMaxLength(51)
+        self.login_input.setPlaceholderText("Scan badge")
+        self.login_input.returnPressed.connect(self.start_login)
+        self.login_input.rejected_scan.connect(self.login_scan_rejected)
+        layout.addWidget(self.login_input)
+        self.login_status = QLabel()
+        self.login_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.login_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.login_status.setWordWrap(True)
+        self.login_status.setMinimumHeight(52)
+        self.login_status.setStyleSheet("color: #a00000; font-size: 18px; font-weight: bold;")
+        layout.addWidget(self.login_status)
+        actions = QHBoxLayout()
+        self.login_setup_button = QPushButton("Connection setup")
+        self.login_setup_button.clicked.connect(self.login_setup)
+        exit_button = QPushButton("Exit EPOS")
+        exit_button.clicked.connect(self.close)
+        for button in (self.login_setup_button, exit_button):
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            actions.addWidget(button)
+        layout.addLayout(actions)
+        layout.addStretch()
+
+    def login_setup(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Store connection")
+        dialog.resize(800, 360)
+        layout = QVBoxLayout(dialog)
+        address = QLineEdit(self.url.text())
+        token = QLineEdit(self.token.text())
+        token.setEchoMode(QLineEdit.EchoMode.Password)
+        form = QFormLayout()
+        form.addRow("Store HTTPS address:", address)
+        form.addRow("Till credential:", token)
+        layout.addLayout(form)
+        for text, field in (("Enter store address", address), ("Enter till credential", token)):
+            button = QPushButton(text)
+            button.clicked.connect(lambda checked=False, target=field: edit_with_keyboard(target, dialog))
+            layout.addWidget(button)
+        message = QLabel()
+        message.setTextFormat(Qt.TextFormat.PlainText)
+        message.setWordWrap(True)
+        layout.addWidget(message)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+
+        def save():
+            try:
+                self.connection_store.save(address.text(), token.text())
+            except (ConnectionStoreError, LookupError) as exc:
+                message.setText(str(exc))
+                return
+            self.url.setText(address.text())
+            self.token.setText(token.text())
+            dialog.accept()
+
+        buttons.accepted.connect(save)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
+        token.clear()
+        dialog.deleteLater()
+        self.focus_barcode()
+
+    def start_login(self):
+        if self.login_worker is not None:
+            return
+        barcode = self.login_input.text().strip()
+        self.login_input.clear()
+        if not barcode:
+            self.login_status.setText("Scan your staff badge.")
+            return
+        self.login_status.setText("Checking badge with the store...")
+        self.login_input.blocked = True
+        self.login_setup_button.setEnabled(False)
+        self.login_result = None
+        self.login_error = ""
+        self.login_worker = LoginWorker(self.url.text(), self.token.text(), barcode, self)
+        self.login_worker.succeeded.connect(self.login_succeeded)
+        self.login_worker.failed.connect(self.login_failed)
+        self.login_worker.finished.connect(self.login_finished)
+        self.login_worker.start()
+
+    def login_succeeded(self, user):
+        self.login_result = user
+
+    def login_failed(self, message):
+        self.login_error = message
+        self.login_status.setText(message)
+
+    def login_finished(self):
+        self.login_worker.deleteLater()
+        self.login_worker = None
+        if self.login_input.rejecting_scan:
+            self.login_status.setText("Wait for the current scan to finish.")
+            return
+        self.finish_login()
+
+    def login_scan_rejected(self):
+        if self.login_worker is None:
+            self.finish_login()
+        else:
+            self.login_status.setText("Scan not accepted while checking the badge.")
+
+    def finish_login(self):
+        self.login_input.blocked = False
+        self.login_setup_button.setEnabled(True)
+        if self.login_result is not None:
+            self.operator = self.login_result
+            self.session_origin = (self.url.text(), self.token.text())
+            self.last_activity = time.monotonic()
+            self.login_result = None
+            name = f"{self.operator.first_name} {self.operator.last_name}"
+            self.operator_label.setText(self.operator_label.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 260))
+            self.operator_label.setToolTip(name)
+            self.menu_operator_label.setText(self.operator_label.text())
+            self.menu_operator_label.setToolTip(name)
+            self.login_status.clear()
+            self.show_menu()
+        else:
+            if self.login_error:
+                self.login_status.setText(self.login_error)
+            self.login_input.setFocus()
+
+    def logout(self):
+        if (
+            self.worker is not None or self.items or self.pending_cash_sale is not None
+            or self.layaway_state["pending"] is not None or self.layaway_state["active"] is not None
+            or self.till_mode != "sale"
+        ):
+            message = "Complete, void or hold the current transaction and resolve any recovery before logging out."
+            self.status.setText(message)
+            self.menu_status.setText(message)
+            return
+        if self.operator is not None and self.operator.staff_session and self.session_origin is not None:
+            self.start_staff_worker(*self.session_origin, self.operator.staff_session, logout=True)
+        self.operator = None
+        self.session_origin = None
+        self.operator_label.clear()
+        self.operator_label.setToolTip("")
+        self.menu_operator_label.clear()
+        self.menu_operator_label.setToolTip("")
+        self.menu_status.clear()
+        self.barcode.clear()
+        self.login_input.clear()
+        self.login_status.clear()
+        self.screen.setCurrentWidget(self.login_page)
+        self.focus_barcode()
+
+    def start_staff_worker(self, base_url, token, session, *, logout=False):
+        worker = StaffSessionWorker(base_url, token, session, logout=logout, parent=self)
+        self.staff_workers.add(worker)
+        worker.failed.connect(lambda message: self.staff_session_error(worker, message))
+        worker.finished.connect(lambda: self.staff_session_finished(worker))
+        worker.start()
+
+    def staff_session_error(self, worker, message):
+        if worker.logout:
+            message = f"Logged out locally, but the store could not confirm logout: {message} The session expires automatically."
+        else:
+            message = f"Staff session could not be refreshed: {message} Resolve any transaction before logging in again."
+        self.login_status.setText(message)
+        self.menu_status.setText(message)
+        self.status.setText(message)
+
+    def staff_session_finished(self, worker):
+        self.staff_workers.discard(worker)
+        worker.deleteLater()
+
+    def refresh_staff_session(self):
+        if (
+            self.operator is None or self.operator.staff_session is None or self.staff_workers
+            or self.session_origin is None or self.session_origin != (self.url.text(), self.token.text())
+        ):
+            return
+        self.start_staff_worker(*self.session_origin, self.operator.staff_session)
 
     def set_till_mode(self, mode):
         self.till_mode = mode
@@ -1314,6 +1753,7 @@ class MainWindow(QMainWindow):
             saved = self.connection_store.load()
         except ConnectionStoreError as exc:
             self.status.setText(str(exc))
+            self.login_status.setText(str(exc))
             return
         if saved is not None:
             self.url.setText(saved[0])
@@ -1352,7 +1792,7 @@ class MainWindow(QMainWindow):
             return
         if barcode.upper().startswith("EM"):
             self.barcode.clear()
-            self.scan_notice.setText("Employee badge not accepted - staff login and manager approval are not implemented yet.")
+            self.scan_notice.setText("Employee badge not accepted here. Log out to sign in; manager approval is not available yet.")
             self.scan_notice.show()
             return
         quantity = self.next_quantity()
@@ -1615,8 +2055,19 @@ class MainWindow(QMainWindow):
             self.status.setText("A layaway is pending/recalled. Restore its original store address and till credential.")
         elif self.items:
             self.status.setText("Connection changed. Refresh basket prices before continuing.")
+        if self.operator is not None:
+            self.update_report_buttons()
 
     def closeEvent(self, event):
+        if self.login_worker is not None:
+            self.login_status.setText("Please wait for the badge check to finish before closing.")
+            event.ignore()
+            return
+        if self.staff_workers:
+            self.login_status.setText("Please wait for the staff session request before closing.")
+            self.status.setText("Please wait for the staff session request before closing.")
+            event.ignore()
+            return
         if self.worker is not None:
             self.status.setText("Please wait for the lookup to finish before closing.")
             event.ignore()
@@ -1632,10 +2083,15 @@ class MainWindow(QMainWindow):
 
 
 def main():
-    app = QApplication(sys.argv)
+    windowed = "--windowed" in sys.argv[1:]
+    qt_args = [sys.argv[0], *(arg for arg in sys.argv[1:] if arg != "--windowed")]
+    app = QApplication(qt_args)
     app.setApplicationVersion(__version__)
     window = MainWindow()
-    window.showFullScreen()
+    if windowed:
+        window.show()
+    else:
+        window.showFullScreen()
     return app.exec()
 
 

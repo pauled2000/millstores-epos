@@ -8,8 +8,8 @@ local store API calculates each line, applicable promotions and the total using
 current catalogue prices, including selected PIC/Coach Party discounts.
 It can record manually handled cash sales and create receipts. It does **not**
 process card payments, refunds, arbitrary manual discounts or replace the
-existing till. Staff login and payment-terminal integration are not implemented
-yet; validate this stage on the test server before live use. Background central
+existing till. Payment-terminal integration is not implemented yet; validate
+this stage on the test server before live use. Background central
 sales upload is implemented by the store app, not by EPOS; confirm that the
 compatible store and central versions are deployed.
 
@@ -18,8 +18,50 @@ compatible store and central versions are deployed.
 The app starts full-screen for a **1024 x 768**, **100% display scaling** Windows
 11 till with a touchscreen and an Enter-terminated barcode scanner. The selling
 screen uses the reference till's two columns of four changing action buttons.
-**MANAGER** is disabled until server-backed staff permissions exist;
-staff badges do not log in or authorise anything yet.
+**MANAGER** is disabled until server-backed staff permissions exist.
+
+### Staff badge login (0.4.2)
+
+Deploy the updated store login API before updating EPOS. At startup scan an
+active staff badge and press Enter (the scanner normally sends Enter). The
+store checks the badge against its locally synced users; central need not be
+online, but the store must be reachable and its catalogue initialised. Use
+**Connection setup** on the login screen if the till connection is not saved.
+After login, the menu shows the signed-in name and the original till's options.
+Select **Till** to begin or **Stock** for a read-only catalogue search by
+description, barcode or concession. Stock quantities are not available.
+The product reference is shown when the store API provides it; the legacy
+import date is not synced.
+**Invoices** searches, browses and reprints this till's completed cash-sale
+receipts. **Totals** and **Grand Totals** show and print today's cash figures,
+including hourly amounts and per-till columns. They require a level-3 user.
+Legacy invoices, card payments, refunds and other unavailable figures are not
+included. The business day uses the store's configured timezone.
+In **Receipts / Setup**, use
+**Back to menu** to return without discarding the basket, or **Log out** to
+return to the login screen. Logout is also available on the menu: complete,
+void or hold an unfinished basket and resolve any pending recovery first.
+Finish or clear a partially entered barcode before returning to the menu.
+Recalled layaways remain protected by their existing recovery rules.
+The screen also logs out after five minutes without input, unless a basket,
+partial scan, operation or recovery is in progress. Read-only enquiry screens
+close on idle logout once their current operation has finished.
+
+Deploy and migrate the updated store before using the report screens. Older
+stores still allow badge login, Till and Stock, but report buttons remain
+disabled. The store binds a short-lived staff session to the till and enforces
+the report permissions itself. Sessions refresh while signed in, including
+while an unfinished basket blocks logout. If the store cannot refresh a
+session, complete or recover the basket before logging in again. Synced user
+removal or badge changes revoke sessions; level changes take effect on the next
+report request. A newly promoted manager must log in again to enable the totals
+buttons. Changing the store connection disables reports until the
+original connection is restored or the operator logs in again.
+
+This protection applies to the new report APIs, not every till operation:
+sales and recovery APIs still authenticate the till, do not enforce user levels
+and do not record the operator. Manager approval for other actions remains
+unimplemented.
 
 ### PLU enquiry (0.4.1)
 
@@ -82,9 +124,17 @@ py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m millstores_epos.app
 ```
 
+For a movable development window, start it with:
+
+```powershell
+.\.venv\Scripts\python.exe -m millstores_epos.app --windowed
+```
+
+Without `--windowed`, EPOS remains full-screen for tills.
+
 Use the store server's HTTPS origin, for example `https://store.example`.
 The running EPOS version is shown in the window title and selling-screen header.
-Version 0.4.1 adds PLU enquiry to the touch till interface above. After updating
+Version 0.4.2 adds badge login to the touch till interface above. After updating
 the app files, close EPOS, run `.\.venv\Scripts\python.exe -m pip install -e .`
 and restart it; an already running app continues using its previously loaded code.
 Provision an individual till credential on the store server using its

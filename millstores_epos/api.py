@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 from urllib.parse import urlsplit
@@ -67,6 +67,7 @@ class SearchProduct:
     selling_price: Decimal
     concession_id: int
     concession_name: str
+    reference: str | None = None
 
 
 @dataclass(frozen=True)
@@ -80,6 +81,16 @@ class SearchPage:
     page: int
     has_more: bool
     items: list[SearchProduct | SearchConcession]
+
+
+@dataclass(frozen=True)
+class StaffUser:
+    id: int
+    employee_number: str
+    first_name: str
+    last_name: str
+    user_level: int
+    staff_session: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -176,17 +187,21 @@ def parse_product(data: object, barcode: str) -> Product:
 
 def request_store(
     base_url: str, token: str, endpoint: str, *, params=None, payload=None,
-    sale_request_id=None, layaway_request_id=None,
+    sale_request_id=None, layaway_request_id=None, staff_session=None,
 ):
     base_url = store_url(base_url)
     validate_token(token)
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    if staff_session is not None:
+        validate_staff_session(staff_session)
+        headers["X-Staff-Session"] = staff_session
     try:
         request = requests.get if payload is None else requests.post
         arguments = {"params": params} if payload is None else {"json": payload}
         with request(
             base_url + endpoint,
             **arguments,
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            headers=headers,
             timeout=(5, 15),
             allow_redirects=False,
             stream=True,
@@ -196,7 +211,9 @@ def request_store(
                     400: "The store rejected the request. Check the basket.",
                     401: "Till credential rejected. Check or replace the credential.",
                     403: "Store access denied. Check HTTPS and store status.",
-                    404: ("PLU search is not available on this store. Deploy the updated store API."
+                    404: ("Badge login is not available on this store. Deploy the updated store API."
+                          if endpoint == "/api/v1/till/login/" else
+                          "PLU search is not available on this store. Deploy the updated store API."
                           if endpoint in ("/api/v1/till/concessions/", "/api/v1/till/products/search/")
                           else "Barcode not found or no longer available."),
                     409: ("Barcode is assigned to multiple concessions. Contact admin."
@@ -206,16 +223,39 @@ def request_store(
                           "Search again or contact admin."),
                     503: "Store catalogue is not ready.",
                 }
+                if endpoint == "/api/v1/till/login/" and response.status_code == 422:
+                    raise LookupError("Badge not recognised. Contact admin if the problem persists.")
+                if endpoint == "/api/v1/till/login/" and response.status_code == 429:
+                    raise LookupError("Too many badge attempts. Wait five minutes or contact admin.")
+                if staff_session is not None:
+                    if response.status_code == 400:
+                        raise LookupError(
+                            "Enter a valid receipt number." if endpoint == "/api/v1/till/reports/invoice/"
+                            else "The store rejected the report request. Contact admin."
+                        )
+                    if response.status_code == 401:
+                        raise LookupError("Till credential or staff session rejected. Scan your badge again.")
+                    if response.status_code == 403:
+                        raise LookupError("Manager permission or store access denied. Contact admin.")
+                    if response.status_code == 404 and endpoint == "/api/v1/till/reports/invoice/":
+                        raise LookupError("No matching invoice was found for this till.")
+                    if response.status_code == 404:
+                        raise LookupError("Staff reports are not available. Deploy the updated store API.")
                 raise LookupError(messages.get(
                     response.status_code,
                     f"Store returned HTTP {response.status_code}. Contact admin.",
                 ))
+            if endpoint == "/api/v1/till/reports/totals/":
+                limit = 1024 * 1024
+            elif layaway_request_id is not None:
+                limit = 512 * 1024
+            elif sale_request_id is not None or endpoint == "/api/v1/till/reports/invoice/":
+                limit = 256 * 1024
+            else:
+                limit = MAX_RESPONSE_BYTES
             content = bytearray()
             for chunk in response.iter_content(8192):
                 content.extend(chunk)
-                limit = 512 * 1024 if layaway_request_id is not None else (
-                    256 * 1024 if sale_request_id is not None else MAX_RESPONSE_BYTES
-                )
                 if len(content) > limit:
                     raise LookupError("The store response is too large.")
             try:
@@ -252,6 +292,44 @@ def request_store(
     return data
 
 
+def validate_staff_session(token: str) -> str:
+    try:
+        if not isinstance(token, str) or len(token) > 128:
+            raise ValueError
+        identifier, secret = token.split(".", 1)
+        UUID(identifier)
+        if not secret or not secret.isascii() or any(char.isspace() for char in secret):
+            raise ValueError
+    except (ValueError, TypeError) as exc:
+        raise LookupError("The store returned an invalid staff session. Contact admin.") from exc
+    return token
+
+
+def login_badge(base_url: str, token: str, barcode: str) -> StaffUser:
+    if not isinstance(barcode, str) or not barcode.strip() or len(barcode) > 50:
+        raise LookupError("Scan a valid staff badge.")
+    data = request_store(base_url, token, "/api/v1/till/login/", payload={"barcode": barcode})
+    if (
+        not isinstance(data, dict) or type(data.get("id")) is not int or data["id"] <= 0
+        or type(data.get("user_level")) is not int or data["user_level"] not in range(4)
+        or any(not isinstance(data.get(field), str) or not data[field].strip() or len(data[field]) > limit
+               for field, limit in (("employee_number", 50), ("first_name", 100), ("last_name", 100)))
+    ):
+        raise LookupError("The store returned invalid staff details. Contact admin.")
+    session = validate_staff_session(data["staff_session"]) if "staff_session" in data else None
+    return StaffUser(
+        data["id"], data["employee_number"], data["first_name"], data["last_name"], data["user_level"], session,
+    )
+
+
+def update_staff_session(base_url: str, token: str, staff_session: str, *, logout=False):
+    endpoint = "/api/v1/till/session/logout/" if logout else "/api/v1/till/session/refresh/"
+    data = request_store(base_url, token, endpoint, payload={}, staff_session=staff_session)
+    expected = "logged_out" if logout else "active"
+    if not isinstance(data, dict) or data.get("status") != expected:
+        raise LookupError("The store returned an invalid staff session response. Contact admin.")
+
+
 def lookup_barcode(base_url: str, token: str, barcode: str) -> Product:
     if not barcode or len(barcode) > 50:
         raise LookupError("Enter a barcode of up to 50 characters.")
@@ -285,6 +363,9 @@ def parse_search_page(data: object, page: int, *, products: bool) -> SearchPage:
             or type(row.get("concession_id")) is not int or row["concession_id"] <= 0
             or not isinstance(row.get("concession_name"), str) or not row["concession_name"]
             or len(row["concession_name"]) > 50 or not isinstance(row.get("selling_price"), str)
+            or ("reference" in row and (
+                not isinstance(row["reference"], str) or len(row["reference"]) > 50
+            ))
         ):
             raise LookupError("The store returned invalid PLU search results.")
         try:
@@ -295,7 +376,7 @@ def parse_search_page(data: object, page: int, *, products: bool) -> SearchPage:
             raise LookupError("The store returned invalid PLU search results.") from exc
         items.append(SearchProduct(
             row["id"], row["barcode"], row["description"], price,
-            row["concession_id"], row["concession_name"],
+            row["concession_id"], row["concession_name"], row.get("reference"),
         ))
     return SearchPage(page, data["has_more"], items)
 

@@ -91,8 +91,8 @@ An EPOS-side upload mechanism is not needed.
 
 | Area | Legacy reference | Current gap / implication |
 | --- | --- | --- |
-| Appearance | 1024 x 768 central area, large coloured buttons, keypad, stacked screens, till/user header | First touch shell is present; login/menu, user header and full workflow parity remain |
-| Staff | Employee-card login, access levels, manager overrides, staff purchaser | Till credential authenticates the device, not the operator; no staff model/API |
+| Appearance | 1024 x 768 central area, large coloured buttons, keypad, stacked screens, till/user header | Touch shell, badge login and menu are present; full workflow parity remains |
+| Staff | Employee-card login, access levels, manager overrides, staff purchaser | Badge-verified screen login; till credential still authenticates the device, not the operator |
 | Item entry | PLU/concession search, explicit quantity, manual-price/unknown items, price changes | PLU search and next-scan quantities are present; manual lines and manager changes need new contracts |
 | Discounts | PIC/Coach plus manager-selected and staff workflows | PIC/Coach exist; staff/other authorised discounts do not |
 | Payments | Cash, card, voucher, credit note and mixed entries | Store sale schema and EPOS are cash-only |
@@ -211,6 +211,12 @@ This is not permission to replace the live till.
   Do not work around ambiguity only in the GUI.
 - [ ] **T09 - Implement staff login, sessions and permissions.**
   Store + EPOS + Central coordination. Depends on T03.
+  Badge login now issues a store-enforced staff session for invoice and
+  totals reports. Totals require level 3; synced user removal or badge changes
+  revoke sessions. Sales and other existing operations still authenticate only
+  the till and do not record the operator; broader permission work is required.
+  The screen logs out after five minutes of inactivity when no transaction,
+  partial scan, operation or recovery is in progress.
   Provide employee-card login, active/revoked staff handling, logout/lock,
   operator identity and action-specific manager approval.
   Decide the central source and store-local sync/revocation policy; avoid
@@ -221,6 +227,8 @@ This is not permission to replace the live till.
   recovery across logout/restart.
 - [ ] **T10 - Build PLU and catalogue enquiry screens.** EPOS.
   Depends on T05, T08.
+  PLU and read-only Stock enquiry are present using the same paginated search.
+  Stock quantities and the legacy import date are not available.
   Add concession chooser, on-screen text keyboard, search results and Add to
   Basket; share search behaviour with a read-only catalogue enquiry screen.
   Show price/reference and clearly labelled available metadata.

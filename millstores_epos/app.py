@@ -515,6 +515,7 @@ class MainWindow(QMainWindow):
             QTableWidget { font-size: 16px; }
             QTableWidget::item:selected { background: #c9e7ff; color: black; }
             QListWidget::item:selected { background: #c9e7ff; color: black; }
+            QHeaderView { background: #eeeeee; }
             QHeaderView::section { background: #eeeeee; color: black; padding: 4px; border: 1px solid #999; }
             QTabWidget::pane { background: white; }
             QTabBar::tab { background: #eeeeee; color: black; }
@@ -610,6 +611,7 @@ class MainWindow(QMainWindow):
         self.status = QLabel("Enter the store address and credential, then scan a barcode.")
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setStyleSheet("background: white; color: black;")
         self.table = QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels([
             "Barcode", "Description", "Concession", "Quantity", "Price", "Total", "Age restricted", "Till discount",
@@ -636,6 +638,7 @@ class MainWindow(QMainWindow):
         self.promotions = QLabel("Promotions: none")
         self.promotions.setTextFormat(Qt.TextFormat.PlainText)
         self.promotions.setWordWrap(True)
+        self.promotions.setStyleSheet("background: white; color: black;")
         promotion_scroll = QScrollArea()
         promotion_scroll.setWidgetResizable(True)
         promotion_scroll.setWidget(self.promotions)

@@ -1,3 +1,5 @@
+import base64
+import binascii
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
@@ -74,6 +76,8 @@ class SearchProduct:
 class SearchConcession:
     id: int
     name: str
+    logo: bytes | None = None
+    logo_error: bool = False
 
 
 @dataclass(frozen=True)
@@ -354,7 +358,19 @@ def parse_search_page(data: object, page: int, *, products: bool) -> SearchPage:
         if not products:
             if not isinstance(row.get("name"), str) or not row["name"] or len(row["name"]) > 50:
                 raise LookupError("The store returned invalid PLU search results.")
-            items.append(SearchConcession(row["id"], row["name"]))
+            encoded = row.get("logo_thumbnail")
+            logo_error = row.get("logo_error", False)
+            if type(logo_error) is not bool or (
+                encoded is not None and (not isinstance(encoded, str) or len(encoded) > 2048)
+            ):
+                raise LookupError("The store returned an invalid concession logo.")
+            try:
+                logo = base64.b64decode(encoded, validate=True) if encoded is not None else None
+            except (ValueError, binascii.Error) as exc:
+                raise LookupError("The store returned an invalid concession logo.") from exc
+            if logo is not None and not 0 < len(logo) <= 1536:
+                raise LookupError("The store returned an invalid concession logo.")
+            items.append(SearchConcession(row["id"], row["name"], logo, logo_error))
             continue
         if (
             not isinstance(row.get("barcode"), str) or not 1 <= len(row["barcode"]) <= 50

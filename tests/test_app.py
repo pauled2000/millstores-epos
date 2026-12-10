@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QPoint, QRect, QSize, QTimer, Qt
-from PySide6.QtGui import QCloseEvent, QColor, QFontDatabase, QFontMetricsF, QPalette
+from PySide6.QtCore import QByteArray, QBuffer, QCoreApplication, QEvent, QEventLoop, QIODevice, QPoint, QRect, QSize, QTimer, Qt
+from PySide6.QtGui import QCloseEvent, QColor, QFontDatabase, QFontMetricsF, QImage, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QWidget
 
@@ -391,10 +391,39 @@ class WindowTests(unittest.TestCase):
         dialog.mode = "concessions"
         dialog.clear_results()
         dialog.show_results(SearchPage(1, False, [SearchConcession(10, "Brand")]))
-        dialog.table.selectRow(0)
+        dialog.concession_grid.setCurrentRow(0)
         self.assertTrue(dialog.accept_button.isEnabled())
         dialog.choose()
         self.assertEqual(dialog.concession.name, "Brand")
+        dialog.close()
+
+    def test_concession_grid_displays_logos_and_selects_the_correct_brand(self):
+        image = QImage(20, 20, QImage.Format.Format_RGB32)
+        image.fill(QColor("red"))
+        raw = QByteArray()
+        buffer = QBuffer(raw)
+        self.assertTrue(buffer.open(QIODevice.OpenModeFlag.WriteOnly))
+        self.assertTrue(image.save(buffer, "JPEG"))
+        buffer.close()
+        dialog = PluDialog("https://store.example", "till.token", self.window, read_only=True)
+        dialog.mode = "concessions"
+        dialog.show_results(SearchPage(1, True, [
+            SearchConcession(12, "Apple", bytes(raw)), SearchConcession(10, "Brand", logo_error=True),
+        ]))
+        dialog.update_buttons()
+        self.assertIs(dialog.results.currentWidget(), dialog.concession_grid)
+        self.assertEqual(dialog.concession_grid.count(), 2)
+        self.assertEqual(dialog.concession_grid.item(0).text(), "Apple")
+        rendered = dialog.concession_grid.item(0).icon().pixmap(20, 20).toImage().pixelColor(10, 10)
+        self.assertGreater(rendered.red(), 200)
+        self.assertLess(rendered.green(), 40)
+        self.assertIn("logos are unavailable", dialog.status.text())
+        self.assertTrue(dialog.next.isEnabled())
+        dialog.concession_grid.setCurrentRow(1)
+        self.assertTrue(dialog.accept_button.isEnabled())
+        dialog.accept_button.click()
+        self.assertEqual(dialog.concession.id, 10)
+        self.assertIs(dialog.results.currentWidget(), dialog.table)
         dialog.close()
 
     def test_staff_report_buttons_require_session_and_manager_level(self):
@@ -999,7 +1028,7 @@ class WindowTests(unittest.TestCase):
         dialog.choose_concession.click()
         self.assertTrue(dialog.worker.wait(5000))
         self.app.processEvents()
-        dialog.table.selectRow(0)
+        dialog.concession_grid.setCurrentRow(0)
         dialog.accept_button.click()
         self.assertEqual(dialog.concession.name, "Brand")
         dialog.query.setText("blue")
@@ -1511,6 +1540,48 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(text.palette().color(QPalette.ColorRole.WindowText).name(), "#000000")
         self.assertEqual(text.text(), result["receipt_text"])
         dialog.close()
+
+    def test_till_messages_remain_readable_under_dark_palette(self):
+        original = self.app.palette()
+        self.addCleanup(self.app.setPalette, original)
+        dark = QPalette(original)
+        dark.setColor(QPalette.ColorRole.Window, QColor("#202020"))
+        dark.setColor(QPalette.ColorRole.Base, QColor("#202020"))
+        self.app.setPalette(dark)
+        self.window.show()
+        self.app.processEvents()
+
+        for label in (self.window.promotions, self.window.status):
+            image = label.grab().toImage()
+            self.assertEqual(image.pixelColor(image.width() - 5, image.height() - 5).name(), "#ffffff")
+            self.assertEqual(label.palette().color(QPalette.ColorRole.WindowText).name(), "#000000")
+
+    @patch("millstores_epos.reports.fetch_totals")
+    def test_totals_table_header_background_remains_light_under_dark_palette(self, fetch):
+        original = self.app.palette()
+        self.addCleanup(self.app.setPalette, original)
+        dark = QPalette(original)
+        dark.setColor(QPalette.ColorRole.Window, QColor("#202020"))
+        dark.setColor(QPalette.ColorRole.Base, QColor("#202020"))
+        dark.setColor(QPalette.ColorRole.Button, QColor("#202020"))
+        self.app.setPalette(dark)
+        for scope in ("till", "store"):
+            data = totals_data()
+            data["scope"] = scope
+            if scope == "till":
+                data["tills"] = data["tills"][:1]
+            fetch.return_value = parse_totals(data, scope)
+            dialog = TotalsDialog("https://store.example", "till.token", "session", scope, self.window)
+            self.assertTrue(dialog.worker.wait(5000))
+            self.app.processEvents()
+            dialog.resize(1024, 768)
+            dialog.show()
+            self.app.processEvents()
+            for table in (dialog.table, dialog.hourly_table):
+                image = table.horizontalHeader().viewport().grab().toImage()
+                self.assertEqual(image.pixelColor(image.width() - 5, image.height() // 2).name(), "#eeeeee")
+            dialog.close()
+            dialog.deleteLater()
 
     def test_cash_and_invoice_controls_remain_readable_under_dark_palette(self):
         original = self.app.palette()

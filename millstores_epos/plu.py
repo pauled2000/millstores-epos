@@ -1,7 +1,9 @@
-from PySide6.QtCore import QThread, Qt, Signal
+from PySide6.QtCore import QSize, QThread, Qt, Signal
+from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QPushButton, QScroller, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QListView, QListWidget, QListWidgetItem, QPushButton, QScroller, QStackedWidget,
+    QStyle, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
 from .api import LookupError, SearchConcession, SearchPage, SearchProduct, search_concessions, search_products
@@ -79,7 +81,21 @@ class PluDialog(QDialog):
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.table.itemSelectionChanged.connect(self.update_buttons)
         QScroller.grabGesture(self.table.viewport(), QScroller.ScrollerGestureType.TouchGesture)
-        layout.addWidget(self.table, 1)
+        self.concession_grid = QListWidget()
+        self.concession_grid.setViewMode(QListView.ViewMode.IconMode)
+        self.concession_grid.setResizeMode(QListView.ResizeMode.Adjust)
+        self.concession_grid.setMovement(QListView.Movement.Static)
+        self.concession_grid.setWrapping(True)
+        self.concession_grid.setWordWrap(True)
+        self.concession_grid.setIconSize(QSize(96, 64))
+        self.concession_grid.setGridSize(QSize(130, 120))
+        self.concession_grid.setSpacing(2)
+        self.concession_grid.itemSelectionChanged.connect(self.update_buttons)
+        QScroller.grabGesture(self.concession_grid.viewport(), QScroller.ScrollerGestureType.TouchGesture)
+        self.results = QStackedWidget()
+        self.results.addWidget(self.table)
+        self.results.addWidget(self.concession_grid)
+        layout.addWidget(self.results, 1)
         if self.read_only:
             note = QLabel("Catalogue enquiry only: stock quantities are not available.")
             note.setWordWrap(True)
@@ -129,6 +145,8 @@ class PluDialog(QDialog):
         self.has_more = False
         self.page = 1
         self.table.setRowCount(0)
+        self.concession_grid.clear()
+        self.results.setCurrentWidget(self.concession_grid if self.mode == "concessions" else self.table)
         self.update_buttons()
 
     def load_page(self, mode: str, page: int):
@@ -141,6 +159,8 @@ class PluDialog(QDialog):
         self.mode, self.page, self.has_more = mode, page, False
         self.rows = []
         self.table.setRowCount(0)
+        self.concession_grid.clear()
+        self.results.setCurrentWidget(self.concession_grid if mode == "concessions" else self.table)
         self.status.setText("Searching the store...")
         self.worker = SearchWorker(
             self.base_url, self.token, mode, page, query,
@@ -154,14 +174,25 @@ class PluDialog(QDialog):
 
     def show_results(self, result: SearchPage):
         self.rows, self.page, self.has_more = result.items, result.page, result.has_more
-        self.table.setRowCount(len(self.rows))
+        self.results.setCurrentWidget(self.concession_grid if self.mode == "concessions" else self.table)
+        self.table.setRowCount(len(self.rows) if self.mode == "products" else 0)
+        self.concession_grid.clear()
+        logo_error = False
         for index, row in enumerate(self.rows):
             if isinstance(row, SearchProduct):
                 values = (row.barcode, row.description, f"£{row.selling_price:.2f}", row.concession_name)
                 if self.read_only:
                     values += (row.reference if row.reference is not None else "Unavailable",)
             else:
-                values = (str(row.id), row.name, "", "")
+                pixmap = QPixmap()
+                loaded = row.logo is not None and pixmap.loadFromData(row.logo, "JPEG")
+                logo_error = logo_error or row.logo_error or (row.logo is not None and not loaded)
+                icon = QIcon(pixmap) if loaded else self.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon)
+                item = QListWidgetItem(icon, row.name)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter)
+                item.setToolTip(row.name)
+                self.concession_grid.addItem(item)
+                continue
             for column, value in enumerate(values):
                 self.table.setItem(index, column, QTableWidgetItem(value))
         if not self.rows:
@@ -172,6 +203,8 @@ class PluDialog(QDialog):
             self.status.setText(
                 f"Page {self.page}. Select {'a concession' if self.mode == 'concessions' else 'an item'} and press ACCEPT."
             )
+        if logo_error:
+            self.status.setText(self.status.text() + " Some concession logos are unavailable. Contact admin.")
 
     def finished_search(self):
         if self.worker is None:
@@ -190,7 +223,7 @@ class PluDialog(QDialog):
         self.query.setEnabled(idle)
         self.previous.setEnabled(idle and self.page > 1)
         self.next.setEnabled(idle and self.has_more)
-        index = self.table.currentRow()
+        index = self.concession_grid.currentRow() if self.mode == "concessions" else self.table.currentRow()
         self.accept_button.setEnabled(
             idle and 0 <= index < len(self.rows)
             and (not self.read_only or isinstance(self.rows[index], SearchConcession))
@@ -199,7 +232,7 @@ class PluDialog(QDialog):
         set_button_colour(self.back, "#ffc0cb" if self.mode == "concessions" else "#ffff00")
 
     def choose(self):
-        index = self.table.currentRow()
+        index = self.concession_grid.currentRow() if self.mode == "concessions" else self.table.currentRow()
         if self.worker is not None or not 0 <= index < len(self.rows):
             return
         item = self.rows[index]

@@ -56,7 +56,7 @@ def receipt_bytes(text: str, *, reprint=False, open_drawer=False, logo=None) -> 
             b"\x1ba\x01\x1dv0\x00" + (width // 8).to_bytes(2, "little")
             + height.to_bytes(2, "little") + bitmap + b"\n\x1ba\x00"
         )
-    return header + encoded + b"\n\n\n\n\x1dV\x00", substituted
+    return header + encoded + b"\n\n\n\n\n\n\n\x1dV\x00", substituted
 
 
 def print_receipt(text: str, receipt_number: str, *, reprint=False, open_drawer=False, logo=None) -> bool:

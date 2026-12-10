@@ -1,3 +1,4 @@
+import base64
 import json
 import unittest
 from unittest.mock import patch
@@ -107,6 +108,18 @@ class LookupTests(unittest.TestCase):
         get.return_value = Response(status=404)
         with self.assertRaisesRegex(LookupError, "Deploy the updated store API"):
             search_products("https://store.example", "till.token", "x", None, 1)
+
+    @patch("millstores_epos.api.requests.get")
+    def test_concession_search_parses_and_validates_optional_logos(self, get):
+        row = {"id": 10, "name": "Brand", "logo_thumbnail": base64.b64encode(b"image").decode(), "logo_error": False}
+        def result(item):
+            return Response(content=json.dumps({"page": 1, "has_more": False, "concessions": [item]}).encode())
+        get.return_value = result(row)
+        self.assertEqual(search_concessions("https://store.example", "till.token", 1).items[0].logo, b"image")
+        for value in ("bad!", "", base64.b64encode(b"x" * 1537).decode()):
+            get.return_value = result({**row, "logo_thumbnail": value})
+            with self.subTest(value=value[:20]), self.assertRaisesRegex(LookupError, "invalid concession logo"):
+                search_concessions("https://store.example", "till.token", 1)
 
     @patch("millstores_epos.api.requests.get")
     def test_plu_search_rejects_malformed_and_mismatched_results(self, get):

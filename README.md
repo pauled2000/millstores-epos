@@ -83,7 +83,7 @@ unimplemented.
 ### PLU enquiry (0.4.1)
 
 Deploy/restart the store with its PLU search API update before updating EPOS.
-No database migration or central update is required. Select **PLU ENQ**, use
+Select **PLU ENQ**, use
 **ENTER TEXT** to search by description or barcode, optionally choose a
 concession, and press **SEARCH**. A concession alone can also be searched.
 Select a row and **ACCEPT** to add it using the current next-scan quantity.
@@ -91,6 +91,10 @@ Use **PREVIOUS** and **NEXT** for further pages; **EXIT** keeps the basket.
 Results are read from the store's current catalogue, exclude internal barcodes
 beginning `999` as in the original enquiry, and do not reserve prices.
 Long result descriptions are shortened; the basket uses the store's full quote.
+The concession picker in PLU and Stock Enquiry shows an alphabetical grid with
+logos where configured, 20 per page. Deploy the updated store and central sync
+before EPOS and allow a sync for logos to appear. Missing logos use a generic
+icon; a warning identifies logos that could not be prepared.
 
 The store checks that the selected product still matches its barcode when it
 quotes the addition. Duplicate barcodes remain blocked, even if a concession
@@ -294,7 +298,8 @@ printer used by the original POS (80 mm paper, 48 columns in the default font).
 Deploy the central 48-column validator first, then the store receipt update,
 then EPOS 0.2.4 or later. New receipts use 48 columns; older 42-column receipt
 text is preserved for reprints. Printing sends a
-RAW spool job, selects CP437 for pound signs, feeds/cuts the paper and pulses
+RAW spool job, selects CP437 for pound signs, feeds the paper with three extra
+blank lines before cutting, and pulses
 the printer's cash-drawer port 0 for a new sale with cash. No drawer pulse is sent
 for reprints or zero-cash sales. Printer failures do not undo sales. Use **View
 last receipt** or **Reprint last receipt** rather than recording the sale again.

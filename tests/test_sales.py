@@ -131,6 +131,12 @@ class CashSaleTests(unittest.TestCase):
         with self.assertRaises(ReceiptPrintError):
             receipt_bytes("Bad\x1b@\n")
 
+    def test_receipts_and_reports_feed_three_extra_lines_before_cutting(self):
+        for text, reprint in (("Receipt\n", False), ("Receipt\n", True), ("Totals", False)):
+            with self.subTest(text=text, reprint=reprint):
+                data, _ = receipt_bytes(text, reprint=reprint)
+                self.assertTrue(data.endswith(text.encode("cp437") + b"\n" * 7 + b"\x1dV\x00"))
+
     def test_logo_raster_precedes_text_and_is_preserved_for_offline_reprints(self):
         logo = {"width": 8, "height": 2, "bitmap_base64": base64.b64encode(b"\x80\x01").decode()}
         self.result["store"]["receipt_logo"] = logo

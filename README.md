@@ -15,29 +15,46 @@ compatible store and central versions are deployed.
 
 ## Touch till interface (0.4.0)
 
-The app starts full-screen for a **1024 x 768**, **100% display scaling** Windows
-11 till with a touchscreen and an Enter-terminated barcode scanner. The selling
+The app starts full-screen for a **1024 x 768** or **1920 x 1080**, **100%
+display scaling** Windows 11 till with a touchscreen and an Enter-terminated
+barcode scanner. On larger displays the extra space is used for content rather
+than scaling up the controls. Screens use the legacy Qt design's Century Gothic
+text, rounded bordered headers and panels, and 72-pixel main action buttons.
+The keypad is shorter to keep the till and recovery messages within 1024 x 768.
+Action colours follow the existing till scheme:
+red for exit/void, yellow for print/close, green for sale/accept, and blue for
+navigation. The selling
 screen uses the reference till's two columns of four changing action buttons.
 **MANAGER** is disabled until server-backed staff permissions exist.
+On entering **Till**, select **SALE** to start a basket, or **VOID** to return
+to the menu. **REFUND** is shown but disabled: the store cannot yet record or
+recover cash refunds safely. In a sale, **VOID** returns to the selection
+screen after any basket is safely discarded.
 
 ### Staff badge login (0.4.2)
 
 Deploy the updated store login API before updating EPOS. At startup scan an
 active staff badge and press Enter (the scanner normally sends Enter). The
 store checks the badge against its locally synced users; central need not be
-online, but the store must be reachable and its catalogue initialised. Use
-**Connection setup** on the login screen if the till connection is not saved.
-After login, the menu shows the signed-in name and the original till's options.
+online, but the store must be reachable and its catalogue initialised. A
+separate setup command is used when the connection is missing or needs repair.
+The red **Shutdown** button closes EPOS; it does not shut down Windows.
+After login, the menu and till show only the signed-in user's first name.
 Select **Till** to begin or **Stock** for a read-only catalogue search by
 description, barcode or concession. Stock quantities are not available.
 The product reference is shown when the store API provides it; the legacy
 import date is not synced.
 **Invoices** searches, browses and reprints this till's completed cash-sale
 receipts. **Totals** and **Grand Totals** show and print today's cash figures,
-including hourly amounts and per-till columns. They require a level-3 user.
+including hourly amounts and per-till columns. The on-screen hourly summary
+shows invoice counts and cash sales for each hour, alongside the per-till
+figures. When opening hours are configured, it includes intersecting hours and
+any hours with out-of-hours sales, marked `*`; otherwise it shows all 24 hours.
+Menu enquiries fill the EPOS window and return to the menu on exit.
+Totals and Grand Totals require a level-3 user.
 Legacy invoices, card payments, refunds and other unavailable figures are not
 included. The business day uses the store's configured timezone.
-In **Receipts / Setup**, use
+In **Receipts**, use
 **Back to menu** to return without discarding the basket, or **Log out** to
 return to the login screen. Logout is also available on the menu: complete,
 void or hold an unfinished basket and resolve any pending recovery first.
@@ -99,13 +116,11 @@ visibly and must be scanned again. A rejected scan is consumed through its final
 Enter even if the request finishes partway through it. Normal scanning focus is
 retained when tapping basket rows or action buttons.
 
-**VOID** asks before discarding an ordinary basket. For a recalled layaway it
-asks for server cancellation instead. **Receipts / Setup** contains receipt,
-layaway, recovery and connection actions, plus **Exit EPOS**; scroll that panel
-to reach the remaining buttons. Connection fields have an on-screen text
-keyboard, including Shift and the address/token punctuation; the credential
-remains masked. The layaway list also has a numeric search keypad.
-Setup is not manager-protected until staff permissions are implemented.
+**VOID** asks before discarding an ordinary basket and then returns to the
+SALE/REFUND selection. For a recalled layaway it asks for server cancellation
+instead. **Receipts** contains receipt, layaway and recovery actions, plus
+**Exit EPOS**; scroll that panel to reach the remaining buttons. The layaway
+list also has a numeric search keypad.
 
 The compact basket shows description, quantity, price, line total and age-check
 status. **Selected item details** exposes barcode, concession and till-discount
@@ -138,16 +153,26 @@ Version 0.4.2 adds badge login to the touch till interface above. After updating
 the app files, close EPOS, run `.\.venv\Scripts\python.exe -m pip install -e .`
 and restart it; an already running app continues using its previously loaded code.
 Provision an individual till credential on the store server using its
-`provision_till` management command. Paste that credential into the password
-field and select **Save connection**. The address and credential are saved
+`provision_till` management command. Close EPOS and run the following command
+as the **same Windows user** that runs EPOS, including to repair a disconnected
+or new till:
+
+```powershell
+.\.venv\Scripts\python.exe -m millstores_epos.app --setup
+```
+
+Enter the HTTPS address and credential and select **Save**. The credential
+field is masked and the on-screen keyboard is available. The details are saved
 together in Windows Credential Manager for the current Windows user on this
 computer, and loaded next time that user starts the app. Saving checks the
 address and credential format but does not test the connection.
 
-To replace them, enter the new details and select **Save connection** again.
-Use **Forget saved connection** to remove them and clear the fields. Other
+To replace them, run the setup command again and save the new details. Restore
+the original connection if a sale or layaway needs recovery. This command hides
+setup from normal screens; it is not an authentication mechanism. Other
 programs running as the same Windows user can access that user's credentials;
-protect the Windows account and restrict till access. Treat the token like a
+protect the Windows account and restrict access to commands and till setup.
+Treat the token like a
 password and do not commit, email or log it. Credential Manager storage does
 not persist the separate `REQUESTS_CA_BUNDLE` certificate setting.
 
@@ -160,7 +185,7 @@ development HTTP server cannot satisfy this requirement.
 
 Scan a barcode (a keyboard-style scanner can send Enter), or enter it and press
 **Add**. Scan again to increase the quantity; select a row and use **Remove one
-selected** in **Receipts / Setup** to remove one unit. **Refresh prices** requests
+selected** in **Receipts** to remove one unit. **Refresh prices** requests
 a fresh quote for the entire basket; **VOID** discards an ordinary basket after
 confirmation. For a recalled layaway, it confirms durable server cancellation
 before clearing.
@@ -238,7 +263,7 @@ pushing a tag that tills will adopt.
 **PAYMENT**, then **CASH**, always requests a fresh quote, even after a previous checkout
 review, and confirms changed totals. For age-restricted items, the operator
 must confirm the required age check before entering cash. Enter one or more
-cash amounts in pounds and select **Add cash amount**. The dialog shows cash
+cash amounts in pounds and select **Add cash**. The dialog shows cash
 entered, outstanding balance and estimated change; the store calculates and
 checks the authoritative total, cash received and change.
 

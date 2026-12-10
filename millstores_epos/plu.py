@@ -5,7 +5,7 @@ from PySide6.QtWidgets import (
 )
 
 from .api import LookupError, SearchConcession, SearchPage, SearchProduct, search_concessions, search_products
-from .touch import edit_with_keyboard
+from .touch import action_row, edit_with_keyboard, screen_header, screen_panel, set_button_colour
 
 
 class SearchWorker(QThread):
@@ -42,7 +42,10 @@ class PluDialog(QDialog):
         self.chosen: SearchProduct | None = None
         self.setWindowTitle("Stock Enquiry" if read_only else "PLU Enquiry")
         self.resize(960, 680)
-        layout = QVBoxLayout(self)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.addWidget(screen_header(self.windowTitle())[0])
+        layout = screen_panel(root)
         self.concession_label = QLabel("Concession: All")
         self.concession_label.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.concession_label)
@@ -91,6 +94,11 @@ class PluDialog(QDialog):
         self.next = QPushButton("NEXT")
         self.accept_button = QPushButton("ACCEPT")
         self.back = QPushButton("EXIT")
+        for button, colour in (
+            (self.previous, "#add8e6"), (self.next, "#add8e6"),
+            (self.accept_button, "#90ee90"),
+        ):
+            set_button_colour(button, colour)
         self.search.clicked.connect(lambda: self.load_page("products", 1))
         self.query.returnPressed.connect(lambda: self.load_page("products", 1))
         self.query.textChanged.connect(self.search_changed)
@@ -98,9 +106,7 @@ class PluDialog(QDialog):
         self.next.clicked.connect(lambda: self.load_page(self.mode, self.page + 1))
         self.accept_button.clicked.connect(self.choose)
         self.back.clicked.connect(self.back_or_exit)
-        for button in (self.search, self.previous, self.next, self.accept_button, self.back):
-            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            actions.addWidget(button)
+        action_row(actions, (self.search, self.previous, self.next, self.accept_button, self.back))
         layout.addLayout(actions)
         self.update_buttons()
 
@@ -190,6 +196,7 @@ class PluDialog(QDialog):
             and (not self.read_only or isinstance(self.rows[index], SearchConcession))
         )
         self.back.setText("REJECT" if self.mode == "concessions" else "EXIT")
+        set_button_colour(self.back, "#ffc0cb" if self.mode == "concessions" else "#ffff00")
 
     def choose(self):
         index = self.table.currentRow()

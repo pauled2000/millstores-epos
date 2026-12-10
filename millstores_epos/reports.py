@@ -2,19 +2,20 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 import textwrap
+import re
 from uuid import UUID
 
 from PySide6.QtCore import QThread, Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton,
-    QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
+    QScroller, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
 )
 
 from .api import LookupError, request_store
 from .receipt_printer import ReceiptPrintError, print_receipt
 from .sales import MAX_MONEY, SaleReceipt, parse_receipt
-from .touch import edit_with_keyboard
+from .touch import action_row, edit_with_keyboard, screen_header, screen_panel, set_button_colour
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,7 @@ class TotalsReport:
     as_of: str
     scope: str
     tills: list[TillTotal]
+    opening_hours: list | None = None
 
 
 def report_money(value):
@@ -73,6 +75,18 @@ def parse_totals(data, scope):
             or (scope == "till" and len(data["tills"]) != 1)
         ):
             raise ValueError
+        opening_hours = data.get("opening_hours")
+        if opening_hours is not None:
+            if not isinstance(opening_hours, list) or len(opening_hours) != 7:
+                raise ValueError
+            for day in opening_hours:
+                if day is not None and (
+                    not isinstance(day, list) or len(day) != 2
+                    or any(not isinstance(value, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value)
+                           for value in day)
+                    or day[0] >= day[1]
+                ):
+                    raise ValueError
         tills = []
         seen = set()
         for row in data["tills"]:
@@ -102,7 +116,7 @@ def parse_totals(data, scope):
             ):
                 raise ValueError
             tills.append(TillTotal(name, transactions, items, sales, received, change, hourly))
-        return TotalsReport(business_date, zone, as_of, scope, tills)
+        return TotalsReport(business_date, zone, as_of, scope, tills, opening_hours)
     except (ValueError, KeyError, TypeError, AttributeError, InvalidOperation) as exc:
         raise LookupError("The store returned invalid totals. Contact admin.") from exc
 
@@ -158,7 +172,8 @@ class ReportDialog(QDialog):
         self.worker: ReportWorker | None = None
         self.waiting = ""
         self.resize(960, 680)
-        self.content_layout = QVBoxLayout(self)
+        self.root_layout = QVBoxLayout(self)
+        self.root_layout.setContentsMargins(8, 8, 8, 8)
         self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
@@ -207,6 +222,8 @@ class InvoiceDialog(ReportDialog):
         self.base_url, self.token, self.session = base_url, token, session
         self.receipt: SaleReceipt | None = None
         self.setWindowTitle("Invoice Enquiry")
+        self.root_layout.addWidget(screen_header(self.windowTitle())[0])
+        self.content_layout = screen_panel(self.root_layout)
         filters = QHBoxLayout()
         self.number = QLineEdit()
         self.number.setMaxLength(40)
@@ -233,13 +250,16 @@ class InvoiceDialog(ReportDialog):
         self.next = QPushButton("NEXT")
         self.print_button = QPushButton("PRINT")
         back = QPushButton("EXIT")
+        for button, colour in (
+            (self.previous, "#add8e6"), (self.next, "#add8e6"), (self.search, "#90ee90"),
+            (self.print_button, "#ffff00"), (back, "#ff0000"),
+        ):
+            set_button_colour(button, colour)
         self.previous.clicked.connect(lambda: self.load("previous"))
         self.next.clicked.connect(lambda: self.load("next"))
         self.print_button.clicked.connect(self.print_invoice)
         back.clicked.connect(self.reject)
-        for button in (self.previous, self.next, self.print_button, back):
-            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            actions.addWidget(button)
+        action_row(actions, (self.previous, self.next, self.print_button, back))
         self.content_layout.addLayout(actions)
         self.update_buttons()
         self.status.setText("Search by receipt number, or use PREVIOUS for the latest invoice on this till.")
@@ -293,6 +313,8 @@ class TotalsDialog(ReportDialog):
         self.base_url, self.token, self.session, self.scope = base_url, token, session, scope
         self.report: TotalsReport | None = None
         self.setWindowTitle("Till Totals" if scope == "till" else "Grand Totals")
+        self.root_layout.addWidget(screen_header(self.windowTitle())[0])
+        self.content_layout = screen_panel(self.root_layout)
         self.heading = QLabel()
         self.heading.setTextFormat(Qt.TextFormat.PlainText)
         self.content_layout.addWidget(self.heading)
@@ -303,18 +325,27 @@ class TotalsDialog(ReportDialog):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setMaximumHeight(240)
+        QScroller.grabGesture(self.table.viewport(), QScroller.ScrollerGestureType.TouchGesture)
         self.content_layout.addWidget(self.table, 1)
+        self.content_layout.addWidget(QLabel("Hourly totals" + (" - all tills" if scope == "store" else "")))
+        self.hourly_table = QTableWidget()
+        self.hourly_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.hourly_table.verticalHeader().setVisible(False)
+        self.hourly_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        QScroller.grabGesture(self.hourly_table.viewport(), QScroller.ScrollerGestureType.TouchGesture)
+        self.content_layout.addWidget(self.hourly_table, 1)
         self.content_layout.addWidget(self.status)
         actions = QHBoxLayout()
         self.refresh = QPushButton("REFRESH")
         self.print_button = QPushButton("PRINT")
         back = QPushButton("EXIT")
+        for button, colour in ((self.refresh, "#add8e6"), (self.print_button, "#ffff00"), (back, "#ff0000")):
+            set_button_colour(button, colour)
         self.refresh.clicked.connect(self.load)
         self.print_button.clicked.connect(self.print_totals)
         back.clicked.connect(self.reject)
-        for button in (self.refresh, self.print_button, back):
-            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            actions.addWidget(button)
+        action_row(actions, (self.refresh, self.print_button, back))
         self.content_layout.addLayout(actions)
         self.update_buttons()
         self.load()
@@ -327,6 +358,8 @@ class TotalsDialog(ReportDialog):
         self.table.clear()
         self.table.setRowCount(0)
         self.table.setColumnCount(0)
+        self.hourly_table.setRowCount(0)
+        self.hourly_table.setColumnCount(0)
         self.start_work(
             lambda: fetch_totals(self.base_url, self.token, self.session, self.scope),
             self.show_totals, "Loading totals...",
@@ -346,16 +379,44 @@ class TotalsDialog(ReportDialog):
             ("Cash received", [till.cash_received for till in tills], True),
             ("Change given", [till.change for till in tills], True),
         ]
-        rows.extend(
-            (f"{hour:02d}:00-{hour:02d}:59", [till.hourly[hour].sales for till in tills], True)
-            for hour in range(24)
-        )
         self.table.setRowCount(len(rows))
         for index, (label, values, money) in enumerate(rows):
             self.table.setItem(index, 0, QTableWidgetItem(label))
             for col, value in enumerate([*values, *([sum(values)] if aggregate else [])], 1):
                 self.table.setItem(index, col, QTableWidgetItem(f"£{value:.2f}" if money else str(value)))
-        self.status.setText("Totals include only completed cash sales recorded by this store.")
+        self.hourly_table.setColumnCount(2 + len(tills) + int(aggregate))
+        self.hourly_table.setHorizontalHeaderLabels(
+            ["Time", "Invoices", *([till.name for till in tills] if aggregate else ["Cash sales"]),
+             *(["Total"] if aggregate else [])]
+        )
+        day = None if report.opening_hours is None else report.opening_hours[date.fromisoformat(report.business_date).weekday()]
+        if report.opening_hours is None:
+            open_hours = set(range(24))
+        elif day is None:
+            open_hours = set()
+        else:
+            start = int(day[0][:2]) * 60 + int(day[0][3:])
+            end = int(day[1][:2]) * 60 + int(day[1][3:])
+            open_hours = {hour for hour in range(24) if hour * 60 < end and (hour + 1) * 60 > start}
+        shown_hours = [hour for hour in range(24) if hour in open_hours
+                       or any(till.hourly[hour].transactions for till in tills)]
+        self.hourly_table.setRowCount(len(shown_hours))
+        for row, hour in enumerate(shown_hours):
+            invoices = sum(till.hourly[hour].transactions for till in tills)
+            sales = [till.hourly[hour].sales for till in tills]
+            values = (
+                f"{hour:02d}:00 - {(hour + 1) % 24:02d}:00" + (" *" if hour not in open_hours else ""), str(invoices),
+                *(f"£{amount:.2f}" for amount in sales),
+                *([f"£{sum(sales, Decimal('0.00')):.2f}"] if aggregate else []),
+            )
+            for col, value in enumerate(values):
+                self.hourly_table.setItem(row, col, QTableWidgetItem(value))
+        message = "Totals include only completed cash sales recorded by this store."
+        if any(hour not in open_hours for hour in shown_hours):
+            message += " * Activity outside opening hours."
+        elif report.opening_hours is None:
+            message += " Opening hours are not configured."
+        self.status.setText(message)
 
     def print_totals(self):
         if self.report is None:

@@ -86,6 +86,16 @@ class LaunchTests(unittest.TestCase):
                     window.return_value.showFullScreen.assert_called_once_with()
                     window.return_value.show.assert_not_called()
 
+    @patch("millstores_epos.app.MainWindow")
+    @patch("millstores_epos.app.QApplication")
+    def test_setup_command_opens_setup_without_showing_till(self, application, window):
+        with patch("sys.argv", ["epos", "--setup", "--windowed"]):
+            self.assertEqual(main(), 0)
+        application.assert_called_once_with(["epos"])
+        window.return_value.login_setup.assert_called_once_with()
+        window.return_value.show.assert_not_called()
+        window.return_value.showFullScreen.assert_not_called()
+
 
 class WindowTests(unittest.TestCase):
     @classmethod
@@ -110,6 +120,7 @@ class WindowTests(unittest.TestCase):
         self.window.login_result = StaffUser(42, "0001", "Alex", "Smith", 1)
         self.window.finish_login()
         self.window.open_till()
+        self.window.manager_button.click()
 
     def tearDown(self):
         self.window.close()
@@ -162,18 +173,51 @@ class WindowTests(unittest.TestCase):
         login.return_value = StaffUser(42, "0001", "Alex", "Smith", 1)
         self.window.show()
         self.app.processEvents()
-        QTest.keyClicks(self.window.login_input, "000023")
-        QTest.keyClick(self.window.login_input, Qt.Key.Key_Return)
+        self.assertIs(self.app.focusWidget(), self.window.login_input)
+        QTest.keyClicks(self.app.focusWidget(), "000023")
+        QTest.keyClick(self.app.focusWidget(), Qt.Key.Key_Return)
         self.assertTrue(self.window.login_worker.wait(5000))
         self.app.processEvents()
         login.assert_called_once_with("https://store.example", "till.token", "000023")
         self.assertIs(self.window.screen.currentWidget(), self.window.menu_page)
-        self.assertEqual(self.window.menu_operator_label.text(), "Alex Smith")
-        self.assertEqual(self.window.operator_label.text(), "Alex Smith")
+        self.assertEqual(self.window.menu_operator_label.text(), "Alex")
+        self.assertEqual(self.window.operator_label.text(), "Alex")
+        self.assertEqual(self.window.menu_operator_label.toolTip(), "Alex")
+        self.assertEqual(self.window.operator_label.toolTip(), "Alex")
         self.assertEqual(self.window.login_input.text(), "")
         self.window.menu_logout_button.click()
         self.assertIs(self.window.screen.currentWidget(), self.window.login_page)
         self.assertEqual(self.window.operator_label.text(), "")
+
+    def test_login_hides_badge_and_connection_controls(self):
+        self.window.logout()
+        self.window.show()
+        self.app.processEvents()
+        self.assertEqual(self.window.login_input.size(), QSize(1, 1))
+        buttons = [button.text() for button in self.window.login_page.findChildren(QPushButton)]
+        self.assertEqual(buttons, ["Shutdown"])
+        for width, height in ((1024, 768), (1920, 1080)):
+            self.window.resize(width, height)
+            self.app.processEvents()
+            shutdown = next(button for button in self.window.login_page.findChildren(QPushButton)
+                            if button.text() == "Shutdown")
+            bounds = QRect(shutdown.mapTo(self.window, QPoint()), shutdown.size())
+            self.assertTrue(self.window.rect().contains(bounds))
+            self.assertEqual(shutdown.size(), QSize(200, 72))
+            self.assertEqual(shutdown.palette().color(QPalette.ColorRole.Button).name(), "#ff0000")
+        self.assertFalse(self.window.url.isVisible())
+        self.assertFalse(self.window.token.isVisible())
+        self.window.finish_login()
+        self.window.login_result = StaffUser(42, "0001", "Alex", "Smith", 1)
+        self.window.finish_login()
+        self.window.open_till()
+        self.window.pages.setCurrentIndex(1)
+        self.app.processEvents()
+        self.assertFalse(self.window.url.isVisible())
+        self.assertFalse(self.window.token.isVisible())
+        visible = [button.text() for button in self.window.till_page.findChildren(QPushButton) if button.isVisible()]
+        self.assertNotIn("Save connection", visible)
+        self.assertNotIn("Forget saved connection", visible)
 
     @patch("millstores_epos.app.login_badge")
     def test_rejected_login_stays_locked_and_logout_cannot_abandon_basket(self, login):
@@ -235,6 +279,44 @@ class WindowTests(unittest.TestCase):
         self.app.processEvents()
         self.assertIs(self.app.focusWidget(), self.window.barcode)
 
+    def test_till_selection_sale_void_and_menu_navigation(self):
+        self.window.show_menu()
+        self.window.open_till()
+        self.assertEqual(self.window.till_mode, "choose")
+        self.assertEqual([button.text() for button in self.window.action_buttons],
+                         ["SALE", "REFUND", "", "", "VOID", "", "", ""])
+        self.assertTrue(self.window.manager_button.isEnabled())
+        self.assertFalse(self.window.plu_button.isEnabled())
+        self.assertFalse(self.window.quantity_button.isEnabled())
+        self.assertTrue(self.window.barcode.blocked)
+        self.assertIn("refunds are not available", self.window.status.text())
+        QTest.keyClicks(self.window.barcode, "123")
+        QTest.keyClick(self.window.barcode, Qt.Key.Key_Return)
+        self.assertEqual(self.window.barcode.text(), "")
+        self.window.manager_button.click()
+        self.assertEqual(self.window.till_mode, "sale")
+        self.assertFalse(self.window.barcode.blocked)
+        self.window.barcode.setText("partial")
+        self.window.clear_button.click()
+        self.assertEqual(self.window.till_mode, "choose")
+        self.assertEqual(self.window.barcode.text(), "")
+        self.window.clear_button.click()
+        self.assertIs(self.window.screen.currentWidget(), self.window.menu_page)
+        self.window.menu_till_button.click()
+        self.assertEqual(self.window.till_mode, "choose")
+
+    @patch("millstores_epos.app.QMessageBox.question")
+    def test_void_only_returns_to_selection_after_basket_discard_confirmed(self, question):
+        self.window.show_quote(quote([{"barcode": "000123", "quantity": 1}]))
+        question.return_value = QMessageBox.StandardButton.Cancel
+        self.window.clear_button.click()
+        self.assertEqual(self.window.till_mode, "sale")
+        self.assertTrue(self.window.items)
+        question.return_value = QMessageBox.StandardButton.Yes
+        self.window.clear_button.click()
+        self.assertEqual(self.window.till_mode, "choose")
+        self.assertEqual(self.window.items, [])
+
     def test_menu_stays_accessible_at_till_resolution(self):
         if not QFontDatabase.families():
             for name in ("GOTHIC.TTF", "GOTHICB.TTF", "segoeui.ttf"):
@@ -279,13 +361,19 @@ class WindowTests(unittest.TestCase):
         self.window.menu_button.click()
         self.assertIs(self.window.screen.currentWidget(), self.window.menu_page)
 
-    @patch("millstores_epos.app.PluDialog")
-    def test_stock_enquiry_is_read_only_and_preserves_basket(self, dialog):
+    def test_stock_enquiry_is_read_only_and_preserves_basket(self):
         self.window.items = [{"barcode": "000123", "quantity": 1}]
         self.window.show_menu()
+        found = []
+
+        def close_stock():
+            dialog = self.window.idle_dialog
+            found.append(isinstance(dialog, PluDialog) and dialog.read_only)
+            dialog.reject()
+
+        QTimer.singleShot(0, close_stock)
         self.window.menu_stock_button.click()
-        dialog.assert_called_once_with("https://store.example", "till.token", self.window, read_only=True)
-        dialog.return_value.exec.assert_called_once()
+        self.assertEqual(found, [True])
         self.assertEqual(self.window.items, [{"barcode": "000123", "quantity": 1}])
         self.assertIs(self.window.screen.currentWidget(), self.window.menu_page)
 
@@ -417,7 +505,11 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(dialog.table.columnCount(), 4)
         self.assertEqual(dialog.table.item(2, 1).text(), "£12.50")
         self.assertEqual(dialog.table.item(2, 3).text(), "£25.00")
-        self.assertEqual(dialog.table.item(13, 3).text(), "£25.00")
+        self.assertEqual(dialog.hourly_table.rowCount(), 24)
+        self.assertEqual([dialog.hourly_table.item(8, col).text() for col in range(5)],
+                         ["08:00 - 09:00", "2", "£12.50", "£12.50", "£25.00"])
+        self.assertEqual([dialog.hourly_table.item(23, col).text() for col in range(5)],
+                         ["23:00 - 00:00", "0", "£0.00", "£0.00", "£0.00"])
         dialog.print_button.click()
         self.assertTrue(dialog.worker.wait(5000))
         self.app.processEvents()
@@ -427,6 +519,59 @@ class WindowTests(unittest.TestCase):
         self.assertTrue(all(len(line) <= 48 for line in printed.splitlines()))
         self.assertFalse(printer.call_args.kwargs["open_drawer"])
         dialog.close()
+
+    @patch("millstores_epos.reports.fetch_totals")
+    def test_till_totals_hourly_summary_uses_only_this_till(self, fetch):
+        data = totals_data()
+        data["scope"] = "till"
+        data["tills"] = data["tills"][:1]
+        fetch.return_value = parse_totals(data, "till")
+        dialog = TotalsDialog("https://store.example", "till.token", "session", "till", self.window)
+        self.assertTrue(dialog.worker.wait(5000))
+        self.app.processEvents()
+        self.assertEqual(dialog.hourly_table.columnCount(), 3)
+        self.assertEqual([dialog.hourly_table.item(8, col).text() for col in range(3)],
+                         ["08:00 - 09:00", "1", "£12.50"])
+        dialog.close()
+
+    @patch("millstores_epos.reports.fetch_totals")
+    def test_hourly_report_shows_open_hours_and_out_of_hours_sales(self, fetch):
+        data = totals_data()
+        data["opening_hours"] = [None, ["10:30", "16:30"], None, None, None, None, None]
+        fetch.return_value = parse_totals(data, "store")
+        dialog = TotalsDialog("https://store.example", "till.token", "session", "store", self.window)
+        self.assertTrue(dialog.worker.wait(5000))
+        self.app.processEvents()
+        self.assertEqual(dialog.hourly_table.rowCount(), 8)
+        self.assertEqual(dialog.hourly_table.item(0, 0).text(), "08:00 - 09:00 *")
+        self.assertEqual(dialog.hourly_table.item(1, 0).text(), "10:00 - 11:00")
+        self.assertEqual(dialog.hourly_table.item(7, 0).text(), "16:00 - 17:00")
+        self.assertIn("outside opening hours", dialog.status.text())
+        dialog.close()
+
+        data["scope"] = "till"
+        data["tills"] = data["tills"][:1]
+        fetch.return_value = parse_totals(data, "till")
+        dialog = TotalsDialog("https://store.example", "till.token", "session", "till", self.window)
+        self.assertTrue(dialog.worker.wait(5000))
+        self.app.processEvents()
+        self.assertEqual(dialog.hourly_table.rowCount(), 8)
+        self.assertEqual(dialog.hourly_table.item(0, 0).text(), "08:00 - 09:00 *")
+        self.assertEqual(dialog.table.item(2, 1).text(), "£12.50")
+        dialog.close()
+
+        data["scope"] = "store"
+        data["opening_hours"][1] = None
+        fetch.return_value = parse_totals(data, "store")
+        dialog = TotalsDialog("https://store.example", "till.token", "session", "store", self.window)
+        self.assertTrue(dialog.worker.wait(5000))
+        self.app.processEvents()
+        self.assertEqual(dialog.hourly_table.rowCount(), 1)
+        self.assertEqual(dialog.hourly_table.item(0, 0).text(), "08:00 - 09:00 *")
+        dialog.close()
+        data["opening_hours"] = [["17:00", "10:00"]] * 7
+        with self.assertRaisesRegex(LookupError, "invalid totals"):
+            parse_totals(data, "store")
 
     @patch("millstores_epos.reports.fetch_totals")
     def test_failed_totals_refresh_does_not_leave_stale_report_printable(self, fetch):
@@ -442,7 +587,270 @@ class WindowTests(unittest.TestCase):
         self.assertIn("Cannot connect", dialog.status.text())
         self.assertFalse(dialog.print_button.isEnabled())
         self.assertEqual(dialog.table.rowCount(), 0)
+        self.assertEqual(dialog.hourly_table.rowCount(), 0)
         dialog.close()
+
+    @patch("millstores_epos.reports.fetch_totals")
+    def test_menu_enquiries_fill_and_follow_window_size(self, fetch):
+        def report(base_url, token, session, scope):
+            data = totals_data()
+            if scope == "till":
+                data["scope"] = "till"
+                data["tills"] = data["tills"][:1]
+            return parse_totals(data, scope)
+
+        fetch.side_effect = report
+        self.window.operator = StaffUser(42, "0001", "Alex", "Smith", 3, "session")
+        self.window.session_origin = ("https://store.example", "till.token")
+        self.window.show_menu()
+        self.window.show()
+        self.app.processEvents()
+        for button, expected in (
+            (self.window.menu_stock_button, PluDialog),
+            (self.window.menu_invoice_button, InvoiceDialog),
+            (self.window.menu_totals_button, TotalsDialog),
+            (self.window.menu_grand_totals_button, TotalsDialog),
+        ):
+            with self.subTest(button=button.text()):
+                self.window.resize(1024, 768)
+                self.app.processEvents()
+                observed = []
+
+                def inspect_page():
+                    dialog = self.window.idle_dialog
+                    if dialog.worker is not None:
+                        dialog.worker.wait(5000)
+                        self.app.processEvents()
+                    observed.append((
+                        isinstance(dialog, expected),
+                        self.window.screen.currentWidget() is dialog,
+                        dialog.geometry() == self.window.screen.rect(),
+                        not self.window.menu_page.isVisible(),
+                    ))
+                    self.window.resize(940, 720)
+                    self.app.processEvents()
+                    observed.append(dialog.geometry() == self.window.screen.rect())
+                    dialog.reject()
+
+                QTimer.singleShot(0, inspect_page)
+                button.click()
+                self.assertEqual(observed, [(True, True, True, True), True])
+                self.assertIs(self.window.screen.currentWidget(), self.window.menu_page)
+
+    def test_idle_logout_closes_embedded_menu_enquiry(self):
+        self.window.show_menu()
+        self.window.last_activity = 0
+        with patch("millstores_epos.app.time.monotonic", return_value=301):
+            QTimer.singleShot(0, self.window.check_idle)
+            self.window.menu_stock_button.click()
+        self.assertIsNone(self.window.operator)
+        self.assertIs(self.window.screen.currentWidget(), self.window.login_page)
+
+    def test_till_action_colours_follow_the_manual_in_each_mode(self):
+        self.window.show()
+        self.window.show_menu()
+        self.window.open_till()
+        self.app.processEvents()
+
+        def colour(button):
+            return button.palette().color(QPalette.ColorRole.Button).name()
+
+        self.assertEqual(colour(self.window.manager_button), "#9acd32")
+        self.assertEqual(colour(self.window.plu_button), "#add8e6")
+        self.assertEqual(colour(self.window.clear_button), "#ff0000")
+        self.window.manager_button.click()
+        self.assertEqual(
+            self.window.manager_button.palette().color(
+                QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText,
+            ).name(), "#000000",
+        )
+        self.assertEqual(colour(self.window.plu_button), "#ffff00")
+        self.assertEqual(colour(self.window.cash_button), "#90ee90")
+        self.assertEqual(colour(self.window.clear_button), "#ff0000")
+        self.window.set_till_mode("payment")
+        self.assertEqual(colour(self.window.carrier_bag_button), "#90ee90")
+        self.assertEqual(colour(self.window.clear_button), "#ff0000")
+
+    def test_main_screens_fit_both_till_resolutions(self):
+        self.window.show()
+        basket_widths = []
+        menu_button_sizes = []
+        till_button_sizes = []
+        keypad_sizes = []
+        for width, height in ((1024, 768), (1920, 1080)):
+            with self.subTest(resolution=(width, height)):
+                self.window.resize(width, height)
+                self.window.show_menu()
+                self.app.processEvents()
+                self.assertEqual(self.window.size(), QSize(width, height))
+                menu_button_sizes.append(self.window.menu_till_button.size())
+                for button in (
+                    self.window.menu_till_button, self.window.menu_invoice_button,
+                    self.window.menu_totals_button, self.window.menu_grand_totals_button,
+                    self.window.menu_stock_button, self.window.menu_logout_button,
+                ):
+                    rect = QRect(button.mapTo(self.window, QPoint()), button.size())
+                    self.assertTrue(self.window.rect().contains(rect), button.text())
+                self.window.open_till()
+                self.window.manager_button.click()
+                self.app.processEvents()
+                basket_widths.append(self.window.table.width())
+                till_button_sizes.append(self.window.action_buttons[0].size())
+                keypad_sizes.append(self.window.keypad.keys["1"].size())
+                for button in (*self.window.action_buttons, *self.window.keypad.keys.values()):
+                    rect = QRect(button.mapTo(self.window, QPoint()), button.size())
+                    self.assertTrue(self.window.rect().contains(rect), button.text())
+        self.assertEqual(menu_button_sizes[0], menu_button_sizes[1])
+        self.assertEqual(menu_button_sizes[0], QSize(256, 256))
+        self.assertEqual(self.window.menu_logout_button.size(), QSize(200, 72))
+        self.assertEqual(till_button_sizes[0], till_button_sizes[1])
+        self.assertEqual(keypad_sizes[0], keypad_sizes[1])
+        self.assertEqual(till_button_sizes[0].height(), 72)
+        self.assertGreater(basket_widths[1], basket_widths[0])
+
+    @patch("millstores_epos.app.list_layaways", return_value={"layaways": [], "has_more": False})
+    @patch("millstores_epos.reports.fetch_totals")
+    def test_enquiry_and_payment_controls_share_framed_layout_and_action_sizes(self, fetch, list_layaways):
+        fetch.return_value = parse_totals(totals_data(), "store")
+        totals = TotalsDialog("https://store.example", "till.token", "session", "store", self.window)
+        layaways = LayawayDialog("https://store.example", "till.token", self.window)
+        for dialog in (totals, layaways):
+            self.assertTrue(dialog.worker.wait(5000))
+        self.app.processEvents()
+        invoice = InvoiceDialog("https://store.example", "till.token", "session", self.window)
+        stock = PluDialog("https://store.example", "till.token", self.window, read_only=True)
+        cash = CashDialog(Decimal("12.50"), self.window)
+        keyboard = TouchKeyboard(self.window.token, self.window)
+        groups = (
+            (totals, (totals.refresh, totals.print_button)),
+            (invoice, (invoice.previous, invoice.next, invoice.print_button)),
+            (stock, (stock.search, stock.previous, stock.next, stock.accept_button, stock.back)),
+            (layaways, (layaways.previous, layaways.next, layaways.recall, layaways.cancel_hold)),
+            (cash, (cash.buttons.button(QDialogButtonBox.StandardButton.Ok),
+                    cash.buttons.button(QDialogButtonBox.StandardButton.Cancel))),
+            (keyboard, (keyboard.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok),
+                        keyboard.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Cancel))),
+        )
+        for dialog, buttons in groups:
+            dialog.show()
+            for size in (QSize(1024, 768), QSize(1920, 1080)):
+                dialog.resize(size)
+                self.app.processEvents()
+                with self.subTest(screen=dialog.windowTitle(), size=size):
+                    self.assertEqual(dialog.size(), size)
+                    header = dialog.findChild(QWidget, "screenHeader")
+                    panel = dialog.findChild(QWidget, "screenPanel")
+                    self.assertIsNotNone(header)
+                    self.assertIsNotNone(panel)
+                    self.assertEqual(header.findChild(QLabel).font().pointSize(), 18)
+                    for button in buttons:
+                        self.assertEqual(button.height(), 72)
+                        self.assertLessEqual(button.width(), 200)
+                        for line in button.text().splitlines():
+                            self.assertGreaterEqual(button.width() - 12, button.fontMetrics().horizontalAdvance(line))
+                        self.assertTrue(dialog.rect().contains(QRect(button.mapTo(dialog, QPoint()), button.size())))
+                    for button in dialog.findChildren(QPushButton):
+                        if button.isVisible() and button.text():
+                            for line in button.text().splitlines():
+                                self.assertGreaterEqual(button.width() - 12, button.fontMetrics().horizontalAdvance(line),
+                                                        f"{dialog.windowTitle()}: {button.text()}")
+            dialog.close()
+
+    @patch("millstores_epos.reports.fetch_totals")
+    def test_report_and_enquiry_action_colours(self, fetch):
+        fetch.return_value = parse_totals(totals_data(), "store")
+        totals = TotalsDialog("https://store.example", "till.token", "session", "store", self.window)
+        self.assertTrue(totals.worker.wait(5000))
+        self.app.processEvents()
+        invoice = InvoiceDialog("https://store.example", "till.token", "session", self.window)
+        stock = PluDialog("https://store.example", "till.token", self.window, read_only=True)
+        for dialog in (totals, invoice, stock):
+            dialog.show()
+        self.app.processEvents()
+
+        def colour(button):
+            return button.palette().color(QPalette.ColorRole.Button).name()
+
+        self.assertEqual(colour(totals.print_button), "#ffff00")
+        self.assertEqual(colour(next(button for button in totals.findChildren(QPushButton)
+                                     if button.text() == "EXIT")), "#ff0000")
+        self.assertEqual(colour(invoice.previous), "#add8e6")
+        self.assertEqual(colour(invoice.next), "#add8e6")
+        self.assertEqual(colour(invoice.search), "#90ee90")
+        self.assertEqual(colour(invoice.print_button), "#ffff00")
+        self.assertEqual(colour(stock.back), "#ffff00")
+        stock.mode = "concessions"
+        stock.update_buttons()
+        self.assertEqual(colour(stock.back), "#ffc0cb")
+        for dialog in (totals, invoice, stock):
+            dialog.close()
+
+    @patch("millstores_epos.reports.fetch_totals")
+    def test_larger_totals_screen_shows_more_hourly_content(self, fetch):
+        fetch.return_value = parse_totals(totals_data(), "store")
+        self.window.operator = StaffUser(42, "0001", "Alex", "Smith", 3, "session")
+        self.window.session_origin = ("https://store.example", "till.token")
+        self.window.show_menu()
+        self.window.show()
+        heights = []
+        for size in (QSize(1024, 768), QSize(1920, 1080)):
+            self.window.resize(size)
+            self.app.processEvents()
+
+            def inspect_page():
+                dialog = self.window.idle_dialog
+                if dialog.worker is not None:
+                    dialog.worker.wait(5000)
+                    self.app.processEvents()
+                heights.append((dialog.geometry() == self.window.screen.rect(), dialog.hourly_table.height()))
+                dialog.reject()
+
+            QTimer.singleShot(0, inspect_page)
+            self.window.menu_grand_totals_button.click()
+        self.assertTrue(all(fills_window for fills_window, height in heights))
+        self.assertGreater(heights[1][1], heights[0][1])
+
+    def test_idle_logout_closes_keyboard_in_embedded_enquiry(self):
+        self.window.show_menu()
+        self.window.last_activity = 0
+
+        def edit():
+            dialog = self.window.idle_dialog
+            QTimer.singleShot(0, self.window.check_idle)
+            edit_with_keyboard(dialog.query, dialog)
+            QTimer.singleShot(0, self.window.check_idle)
+
+        with patch("millstores_epos.app.time.monotonic", return_value=301):
+            QTimer.singleShot(0, edit)
+            self.window.menu_stock_button.click()
+        self.assertIsNone(self.window.operator)
+        self.assertIs(self.window.screen.currentWidget(), self.window.login_page)
+
+    @patch("millstores_epos.reports.fetch_totals")
+    def test_window_close_waits_for_embedded_report_worker(self, fetch):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        fetch.side_effect = lambda *args: (release.wait(5), parse_totals(totals_data(), "store"))[1]
+        self.window.operator = StaffUser(42, "0001", "Alex", "Smith", 3, "session")
+        self.window.session_origin = ("https://store.example", "till.token")
+        self.window.show_menu()
+        self.window.show()
+        observed = []
+
+        def attempt_close():
+            dialog = self.window.idle_dialog
+            observed.append(self.window.close())
+            observed.append(dialog.status.text())
+            release.set()
+            dialog.worker.wait(5000)
+            self.app.processEvents()
+            dialog.reject()
+
+        QTimer.singleShot(0, attempt_close)
+        self.window.menu_grand_totals_button.click()
+        self.assertFalse(observed[0])
+        self.assertIn("Wait for the current operation", observed[1])
+        self.assertIs(self.window.screen.currentWidget(), self.window.menu_page)
 
     @patch("millstores_epos.reports.fetch_totals")
     def test_report_dialogs_fit_till_resolution(self, fetch):
@@ -578,7 +986,7 @@ class WindowTests(unittest.TestCase):
         self.window.show()
         self.app.processEvents()
         self.assertEqual(self.window.size(), QSize(1024, 768))
-        self.assertEqual(self.window.operator_label.toolTip(), "A" * 100 + " " + "B" * 100)
+        self.assertEqual(self.window.operator_label.toolTip(), "A" * 100)
 
     @patch("millstores_epos.plu.search_products")
     @patch("millstores_epos.plu.search_concessions")
@@ -1103,6 +1511,29 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(text.palette().color(QPalette.ColorRole.WindowText).name(), "#000000")
         self.assertEqual(text.text(), result["receipt_text"])
         dialog.close()
+
+    def test_cash_and_invoice_controls_remain_readable_under_dark_palette(self):
+        original = self.app.palette()
+        self.addCleanup(self.app.setPalette, original)
+        dark = QPalette(original)
+        dark.setColor(QPalette.ColorRole.Window, QColor("black"))
+        dark.setColor(QPalette.ColorRole.Base, QColor("black"))
+        dark.setColor(QPalette.ColorRole.Text, QColor("white"))
+        dark.setColor(QPalette.ColorRole.WindowText, QColor("white"))
+        self.app.setPalette(dark)
+        cash = CashDialog(Decimal("10.00"), self.window)
+        invoice = InvoiceDialog("https://store.example", "till.token", "session", self.window)
+        cash.show()
+        invoice.show()
+        self.app.processEvents()
+        for control in (cash.entries, invoice.text):
+            self.assertEqual(control.palette().color(QPalette.ColorRole.Base).name(), "#ffffff")
+            self.assertEqual(control.palette().color(QPalette.ColorRole.Text).name(), "#000000")
+        self.assertEqual(self.window.program_label.palette().color(QPalette.ColorRole.WindowText).name(), "#000000")
+        self.assertEqual(self.window.pages.tabBar().palette().color(QPalette.ColorRole.ButtonText).name(), "#000000")
+        self.assertEqual(self.window.table.horizontalHeader().palette().color(QPalette.ColorRole.ButtonText).name(), "#000000")
+        cash.close()
+        invoice.close()
 
     def test_receipt_paper_and_logo_keep_80mm_proportions_when_window_is_resized(self):
         pending = pending_sale("https://store.example", "till.token", cash_quote(), ["15.00"], False)

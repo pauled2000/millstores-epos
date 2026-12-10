@@ -17,7 +17,10 @@ from .api import (
     SaleRejected, StaffUser, login_badge, parse_basket_quote, quote_basket, update_staff_session,
 )
 from .connection_store import ConnectionStore, ConnectionStoreError
-from .touch import NumericKeypad, ScanLineEdit, TouchKeyboard, edit_with_keyboard
+from .touch import (
+    NumericKeypad, ScanLineEdit, TouchKeyboard, action_button, action_row, edit_with_keyboard,
+    screen_header, screen_panel, set_button_colour,
+)
 from .plu import PluDialog
 from .receipt_printer import ReceiptPrintError, logo_image, print_receipt
 from .reports import InvoiceDialog, TotalsDialog
@@ -186,7 +189,10 @@ class LayawayDialog(QDialog):
         self.chosen = None
         self.setWindowTitle("Store layaways")
         self.resize(960, 680)
-        layout = QVBoxLayout(self)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.addWidget(screen_header("Layaways")[0])
+        layout = screen_panel(root)
         content = QHBoxLayout()
         list_layout = QVBoxLayout()
         search = QHBoxLayout()
@@ -224,16 +230,19 @@ class LayawayDialog(QDialog):
         self.previous = QPushButton("Previous")
         self.next = QPushButton("Next")
         self.recall = QPushButton("Recall")
-        self.cancel_hold = QPushButton("Cancel layaway")
+        self.cancel_hold = QPushButton("Cancel\nlayaway")
         close = QPushButton("Close")
+        for button, colour in (
+            (self.previous, "#add8e6"), (self.next, "#add8e6"),
+            (self.recall, "#90ee90"), (self.cancel_hold, "#ffc0cb"), (close, "#ffff00"),
+        ):
+            set_button_colour(button, colour)
         self.previous.clicked.connect(lambda: self.load_page(self.page - 1))
         self.next.clicked.connect(lambda: self.load_page(self.page + 1))
         self.recall.clicked.connect(lambda: self.choose("recall"))
         self.cancel_hold.clicked.connect(lambda: self.choose("cancel"))
         close.clicked.connect(self.reject)
-        for button in (self.previous, self.next, self.recall, self.cancel_hold, close):
-            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            actions.addWidget(button)
+        action_row(actions, (self.previous, self.next, self.recall, self.cancel_hold, close))
         layout.addLayout(actions)
         self.load_page(1)
 
@@ -318,11 +327,16 @@ class CashDialog(QDialog):
         self.payments: list[str] = []
         self.setWindowTitle("Cash payment")
         self.resize(960, 660)
-        layout = QVBoxLayout(self)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.addWidget(screen_header("Cash payment")[0])
+        layout = screen_panel(root)
         total_label = QLabel(f"Sale total: £{total:.2f}")
         total_label.setFont(QFont("Century Gothic", 24, QFont.Weight.Bold))
         layout.addWidget(total_label)
-        layout.addWidget(QLabel("Handle cash manually. Card payments are not supported."))
+        note = QLabel("Handle cash manually. Card payments are not supported.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
         content = QHBoxLayout()
         cash_layout = QVBoxLayout()
         self.entries = QListWidget()
@@ -340,8 +354,10 @@ class CashDialog(QDialog):
         self.amount.setPlaceholderText("Cash received in pounds")
         cash_layout.addWidget(self.amount)
         actions = QHBoxLayout()
-        add = QPushButton("Add cash amount")
-        remove = QPushButton("Remove selected entry")
+        add = QPushButton("Add cash")
+        remove = QPushButton("Remove entry")
+        set_button_colour(add, "#90ee90")
+        set_button_colour(remove, "#ffc0cb")
         add.setDefault(True)
         remove.setAutoDefault(False)
         add.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -353,6 +369,7 @@ class CashDialog(QDialog):
         cash_layout.addLayout(actions)
         self.summary = QLabel()
         self.summary.setFont(QFont("Century Gothic", 16))
+        self.summary.setWordWrap(True)
         cash_layout.addWidget(self.summary)
         content.addLayout(cash_layout, 1)
         self.keypad = NumericKeypad(self.amount, self, decimal=True)
@@ -367,9 +384,14 @@ class CashDialog(QDialog):
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
         )
-        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Record cash sale")
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Record\ncash sale")
+        set_button_colour(self.buttons.button(QDialogButtonBox.StandardButton.Ok), "#90ee90")
+        set_button_colour(self.buttons.button(QDialogButtonBox.StandardButton.Cancel), "#ff0000")
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setAutoDefault(False)
         self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setAutoDefault(False)
+        for button in (self.buttons.button(QDialogButtonBox.StandardButton.Ok),
+                       self.buttons.button(QDialogButtonBox.StandardButton.Cancel)):
+            action_button(button)
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
         layout.addWidget(self.buttons)
@@ -470,23 +492,34 @@ class MainWindow(QMainWindow):
         self.last_layaway: Layaway | None = None
         self.sale_store = SaleStore()
         self.connection_store = ConnectionStore()
-        self.till_mode = "sale"
+        self.till_mode = "choose"
         self.adding_product = False
         self.setWindowTitle(f"Millstores EPOS v{__version__} - Cash Sales")
         self.resize(1024, 768)
-        self.setFont(QFont("Century Gothic", 11))
+        self.setFont(QFont("Century Gothic", 13))
         self.setStyleSheet("""
-            QMainWindow { background: #f4f4f4; color: black; }
+            QMainWindow, QStackedWidget, QDialog { background: white; color: black; }
+            QLabel { color: black; }
             QPushButton {
                 min-height: 48px; min-width: 72px; font-size: 18px; color: black;
-                background: white; border: 2px solid #333; border-radius: 10px;
+                background: white; border: 2px solid black; border-radius: 10px; padding: 0 6px;
             }
             QPushButton:pressed { border-color: red; }
             QPushButton:checked { border: 3px solid #a00000; font-weight: bold; }
             QPushButton:disabled { color: #777; border-color: #aaa; }
-            QLineEdit { min-height: 40px; font-size: 20px; color: black; background: white; }
-            QTableWidget { color: black; background: white; font-size: 16px; }
+            QPushButton[touchAction="true"] { min-height: 68px; max-height: 68px; min-width: 164px; }
+            QLineEdit { min-height: 34px; font-size: 20px; color: black; background: white;
+                        border: 2px solid black; border-radius: 6px; padding: 2px; }
+            QTableWidget, QListWidget, QTextEdit { color: black; background: white; }
+            QTableWidget, QListWidget, QTextEdit { border: 2px solid black; border-radius: 6px; }
+            QTableWidget { font-size: 16px; }
             QTableWidget::item:selected { background: #c9e7ff; color: black; }
+            QListWidget::item:selected { background: #c9e7ff; color: black; }
+            QHeaderView::section { background: #eeeeee; color: black; padding: 4px; border: 1px solid #999; }
+            QTabWidget::pane { background: white; }
+            QTabBar::tab { background: #eeeeee; color: black; }
+            QTabBar::tab:selected { background: white; }
+            QScrollArea { background: white; }
             QScrollBar:vertical { width: 40px; }
             QScrollBar:horizontal { height: 40px; }
             QTabBar::tab { min-height: 44px; min-width: 150px; }
@@ -499,14 +532,14 @@ class MainWindow(QMainWindow):
         self.screen.addWidget(self.menu_page)
         self.till_page = QWidget()
         self.screen.addWidget(self.till_page)
-        layout = QVBoxLayout(self.till_page)
-        layout.setContentsMargins(8, 8, 8, 8)
-        header = QHBoxLayout()
-        self.program_label = QLabel("Till - SALE")
-        self.program_label.setFont(QFont("Century Gothic", 18, QFont.Weight.Bold))
-        header.addWidget(self.program_label)
-        header.addStretch()
+        root = QVBoxLayout(self.till_page)
+        root.setContentsMargins(8, 8, 8, 8)
+        header_widget, header = screen_header("Till")
+        self.program_label = header_widget.findChild(QLabel)
+        root.addWidget(header_widget)
+        layout = screen_panel(root)
         self.operator_label = QLabel()
+        self.operator_label.setFont(QFont("Century Gothic", 18))
         self.operator_label.setTextFormat(Qt.TextFormat.PlainText)
         self.operator_label.setMaximumWidth(260)
         header.addWidget(self.operator_label)
@@ -518,7 +551,6 @@ class MainWindow(QMainWindow):
         self.menu_button.clicked.connect(self.show_menu)
         self.version_label = QLabel(f"v{__version__}")
         header.addWidget(self.version_label)
-        layout.addLayout(header)
         body = QHBoxLayout()
         self.pages = QTabWidget()
         basket_page = QWidget()
@@ -532,37 +564,18 @@ class MainWindow(QMainWindow):
         tools_scroll.setWidgetResizable(True)
         tools_scroll.setWidget(tools_page)
         QScroller.grabGesture(tools_scroll.viewport(), QScroller.ScrollerGestureType.TouchGesture)
-        self.pages.addTab(tools_scroll, "Receipts / Setup")
+        self.pages.addTab(tools_scroll, "Receipts")
         self.pages.currentChanged.connect(self.focus_barcode)
 
-        self.url = QLineEdit()
+        self.url = QLineEdit(self)
         self.url.setPlaceholderText("https://store.example")
-        self.token = QLineEdit()
+        self.token = QLineEdit(self)
         self.token.setEchoMode(QLineEdit.EchoMode.Password)
         self.token.setPlaceholderText("Individual till credential")
         self.url.textChanged.connect(self.connection_changed)
         self.token.textChanged.connect(self.connection_changed)
-        config = QFormLayout()
-        config.addRow("Store HTTPS address:", self.url)
-        config.addRow("Till credential:", self.token)
-        tools_layout.addLayout(config)
-        keyboard_actions = QHBoxLayout()
-        for text, field in (("Enter store address", self.url), ("Enter till credential", self.token)):
-            button = QPushButton(text)
-            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            button.clicked.connect(lambda checked=False, target=field: edit_with_keyboard(target, self))
-            keyboard_actions.addWidget(button)
-        tools_layout.addLayout(keyboard_actions)
-        settings_actions = QHBoxLayout()
-        self.save_connection_button = QPushButton("Save connection")
-        self.forget_connection_button = QPushButton("Forget saved connection")
-        self.save_connection_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.forget_connection_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.save_connection_button.clicked.connect(self.save_connection)
-        self.forget_connection_button.clicked.connect(self.forget_connection)
-        settings_actions.addWidget(self.save_connection_button)
-        settings_actions.addWidget(self.forget_connection_button)
-        tools_layout.addLayout(settings_actions)
+        self.url.hide()
+        self.token.hide()
 
         self.barcode = ScanLineEdit()
         self.barcode.setMaxLength(50)
@@ -641,6 +654,7 @@ class MainWindow(QMainWindow):
         totals.addWidget(self.total_items)
         basket_layout.addLayout(totals)
         actions = QGridLayout()
+        actions.setVerticalSpacing(2)
         self.remove_button = QPushButton("Remove one selected")
         self.refresh_button = QPushButton("Refresh prices")
         self.clear_button = QPushButton("Clear basket")
@@ -655,6 +669,7 @@ class MainWindow(QMainWindow):
         self.quantity_button = QPushButton("QUANTITY")
         self.quantity_button.clicked.connect(self.enter_quantity)
         self.manager_button = QPushButton("MANAGER")
+        self.manager_button.clicked.connect(self.start_sale)
         self.plu_button = QPushButton("PLU ENQ")
         self.plu_button.clicked.connect(self.open_plu)
         self.action_buttons = (
@@ -663,10 +678,10 @@ class MainWindow(QMainWindow):
         )
         for index, button in enumerate(self.action_buttons):
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            button.setMinimumHeight(64)
             actions.addWidget(button, index % 4, index // 4)
         side = QVBoxLayout()
         side.setContentsMargins(0, 0, 0, 0)
+        side.setSpacing(2)
         side.addLayout(actions)
         self.keypad = NumericKeypad(self.barcode, self)
         self.keypad.submitted.connect(self.keypad_enter)
@@ -767,11 +782,13 @@ class MainWindow(QMainWindow):
             self.worker is not None or self.items or self.pending_cash_sale is not None
             or self.sales_state_error or self.layaway_state_error
             or self.layaway_state["pending"] is not None or self.layaway_state["active"] is not None
-            or self.till_mode != "sale" or self.barcode.text() or self.barcode.rejecting_scan
+            or self.till_mode == "payment" or self.barcode.text() or self.barcode.rejecting_scan
             or self.checkout_requested or self.payment_requested or self.adding_product
         ):
             return
         modal = QApplication.activeModalWidget()
+        if modal is None and self.screen.currentWidget() is self.idle_dialog:
+            modal = self.idle_dialog
         if modal is not None:
             dialog = self.idle_dialog
             if dialog is None or getattr(dialog, "worker", None) is not None:
@@ -798,19 +815,17 @@ class MainWindow(QMainWindow):
 
     def build_menu_page(self):
         self.menu_page.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        layout = QVBoxLayout(self.menu_page)
-        layout.setContentsMargins(12, 12, 12, 12)
-        header = QHBoxLayout()
-        heading = QLabel("Menu")
-        heading.setFont(QFont("Century Gothic", 18, QFont.Weight.Bold))
-        header.addWidget(heading)
-        header.addStretch()
+        root = QVBoxLayout(self.menu_page)
+        root.setContentsMargins(8, 8, 8, 8)
+        header_widget, header = screen_header("Menu")
+        root.addWidget(header_widget)
+        layout = screen_panel(root)
         self.menu_operator_label = QLabel()
+        self.menu_operator_label.setFont(QFont("Century Gothic", 18))
         self.menu_operator_label.setTextFormat(Qt.TextFormat.PlainText)
         self.menu_operator_label.setMaximumWidth(260)
         header.addWidget(self.menu_operator_label)
         header.addWidget(QLabel(f"v{__version__}"))
-        layout.addLayout(header)
         grid = QGridLayout()
         grid.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.menu_till_button = QPushButton("Till")
@@ -835,7 +850,7 @@ class MainWindow(QMainWindow):
             button = buttons[label]
             button.setFont(QFont("Century Gothic", 24))
             button.setStyleSheet(
-                "font-size: 28px; min-width: 252px; max-width: 252px; "
+                "font-size: 28px; min-width: 240px; max-width: 240px; "
                 "min-height: 252px; max-height: 252px;"
             )
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -852,9 +867,10 @@ class MainWindow(QMainWindow):
         self.menu_logout_button = QPushButton("Logout")
         self.menu_logout_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.menu_logout_button.setStyleSheet(
-            "background-color: #ff8080; font-size: 24px; min-width: 196px; max-width: 196px; "
+            "background-color: #ff0000; font-size: 24px; min-width: 184px; max-width: 184px; "
             "min-height: 68px; max-height: 68px;"
         )
+        self.menu_logout_button.setFixedSize(200, 72)
         self.menu_logout_button.clicked.connect(self.logout)
         actions.addWidget(self.menu_logout_button)
         layout.addLayout(actions)
@@ -868,10 +884,15 @@ class MainWindow(QMainWindow):
         if self.screen.currentWidget() is self.till_page and (self.barcode.text() or self.barcode.rejecting_scan):
             self.status.setText("Complete or clear the barcode entry before returning to the menu.")
             return
+        if (
+            not self.items and self.pending_cash_sale is None and self.layaway_state["pending"] is None
+            and self.layaway_state["active"] is None and self.till_mode != "payment"
+        ):
+            self.set_till_mode("choose")
         message = (
             "Return to Till to complete, void or hold the transaction and resolve any recovery before logging out."
             if (self.items or self.pending_cash_sale is not None or self.layaway_state["pending"] is not None
-                or self.layaway_state["active"] is not None or self.till_mode != "sale")
+                or self.layaway_state["active"] is not None or self.till_mode == "payment")
             else ""
         )
         if self.operator.staff_session is None:
@@ -887,17 +908,18 @@ class MainWindow(QMainWindow):
         if self.operator is None:
             return
         self.screen.setCurrentWidget(self.till_page)
+        if (
+            self.till_mode == "choose" and self.pending_cash_sale is None
+            and not self.sales_state_error and not self.layaway_blocked()
+        ):
+            self.status.setText("Select SALE. Cash refunds are not available yet.")
         self.focus_barcode()
 
     def open_stock(self):
         if self.operator is None or self.worker is not None:
             return
         dialog = PluDialog(self.url.text(), self.token.text(), self, read_only=True)
-        self.idle_dialog = dialog
-        dialog.exec()
-        self.idle_dialog = None
-        dialog.deleteLater()
-        self.focus_barcode()
+        self.open_menu_dialog(dialog)
 
     def update_report_buttons(self):
         available = (
@@ -915,63 +937,88 @@ class MainWindow(QMainWindow):
         if not self.menu_invoice_button.isEnabled() or self.operator is None or self.operator.staff_session is None:
             return
         dialog = InvoiceDialog(self.url.text(), self.token.text(), self.operator.staff_session, self)
-        self.idle_dialog = dialog
-        dialog.exec()
-        self.idle_dialog = None
-        dialog.deleteLater()
-        self.focus_barcode()
+        self.open_menu_dialog(dialog)
 
     def open_totals(self, scope):
         button = self.menu_totals_button if scope == "till" else self.menu_grand_totals_button
         if not button.isEnabled() or self.operator is None or self.operator.staff_session is None:
             return
         dialog = TotalsDialog(self.url.text(), self.token.text(), self.operator.staff_session, scope, self)
+        self.open_menu_dialog(dialog)
+
+    def open_menu_dialog(self, dialog):
+        previous = self.screen.currentWidget()
+        dialog.setWindowFlags(Qt.WindowType.Widget)
+        self.screen.addWidget(dialog)
+        self.screen.setCurrentWidget(dialog)
         self.idle_dialog = dialog
         dialog.exec()
         self.idle_dialog = None
+        if self.screen.currentWidget() is dialog:
+            self.screen.setCurrentWidget(previous)
+        self.screen.removeWidget(dialog)
         dialog.deleteLater()
         self.focus_barcode()
 
     def build_login_page(self):
         layout = QVBoxLayout(self.login_page)
-        layout.addStretch()
-        heading = QLabel("STAFF LOGIN")
-        heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        heading.setFont(QFont("Century Gothic", 26, QFont.Weight.Bold))
-        layout.addWidget(heading)
-        prompt = QLabel("Scan your staff badge to sign in")
+        layout.setContentsMargins(8, 8, 8, 8)
+        header, header_layout = screen_header("Login")
+        title = QLabel("Till")
+        title.setFont(QFont("Century Gothic", 18))
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        header_layout.insertWidget(1, title, 1)
+        layout.addWidget(header)
+        panel = QWidget()
+        panel.setObjectName("loginPanel")
+        panel.setStyleSheet("#loginPanel { border: 2px solid black; border-radius: 9px; background: white; }")
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.addStretch(2)
+        prompt = QLabel("Please Scan your Employee Card")
         prompt.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(prompt)
+        prompt.setFont(QFont("Century Gothic", 25))
+        panel_layout.addWidget(prompt)
         self.login_input = ScanLineEdit()
         self.login_input.setEchoMode(QLineEdit.EchoMode.Password)
         self.login_input.setMaxLength(51)
-        self.login_input.setPlaceholderText("Scan badge")
+        self.login_input.setFixedSize(1, 1)
+        self.login_input.setStyleSheet(
+            "border: none; padding: 0; background: transparent; color: transparent; min-height: 0;"
+        )
         self.login_input.returnPressed.connect(self.start_login)
         self.login_input.rejected_scan.connect(self.login_scan_rejected)
-        layout.addWidget(self.login_input)
+        panel_layout.addWidget(self.login_input, 0, Qt.AlignmentFlag.AlignCenter)
         self.login_status = QLabel()
         self.login_status.setTextFormat(Qt.TextFormat.PlainText)
         self.login_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.login_status.setWordWrap(True)
         self.login_status.setMinimumHeight(52)
         self.login_status.setStyleSheet("color: #a00000; font-size: 18px; font-weight: bold;")
-        layout.addWidget(self.login_status)
+        panel_layout.addWidget(self.login_status)
+        panel_layout.addStretch(3)
         actions = QHBoxLayout()
-        self.login_setup_button = QPushButton("Connection setup")
-        self.login_setup_button.clicked.connect(self.login_setup)
-        exit_button = QPushButton("Exit EPOS")
+        actions.addStretch()
+        exit_button = QPushButton("Shutdown")
+        exit_button.setStyleSheet(
+            "background-color: #ff0000; font-size: 24px; min-width: 184px; max-width: 184px; "
+            "min-height: 68px; max-height: 68px;"
+        )
+        exit_button.setFont(QFont("Century Gothic", 24))
+        exit_button.setFixedSize(200, 72)
         exit_button.clicked.connect(self.close)
-        for button in (self.login_setup_button, exit_button):
-            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            actions.addWidget(button)
-        layout.addLayout(actions)
-        layout.addStretch()
+        exit_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        actions.addWidget(exit_button)
+        panel_layout.addLayout(actions)
+        layout.addWidget(panel, 1)
 
     def login_setup(self):
         dialog = QDialog(self)
         dialog.setWindowTitle("Store connection")
         dialog.resize(800, 360)
-        layout = QVBoxLayout(dialog)
+        root = QVBoxLayout(dialog)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.addWidget(screen_header("Store connection")[0])
+        layout = screen_panel(root)
         address = QLineEdit(self.url.text())
         token = QLineEdit(self.token.text())
         token.setEchoMode(QLineEdit.EchoMode.Password)
@@ -988,6 +1035,13 @@ class MainWindow(QMainWindow):
         message.setWordWrap(True)
         layout.addWidget(message)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        for standard, colour in (
+            (QDialogButtonBox.StandardButton.Save, "#90ee90"),
+            (QDialogButtonBox.StandardButton.Cancel, "#ff0000"),
+        ):
+            button = buttons.button(standard)
+            set_button_colour(button, colour)
+            action_button(button)
 
         def save():
             try:
@@ -1017,7 +1071,6 @@ class MainWindow(QMainWindow):
             return
         self.login_status.setText("Checking badge with the store...")
         self.login_input.blocked = True
-        self.login_setup_button.setEnabled(False)
         self.login_result = None
         self.login_error = ""
         self.login_worker = LoginWorker(self.url.text(), self.token.text(), barcode, self)
@@ -1049,13 +1102,12 @@ class MainWindow(QMainWindow):
 
     def finish_login(self):
         self.login_input.blocked = False
-        self.login_setup_button.setEnabled(True)
         if self.login_result is not None:
             self.operator = self.login_result
             self.session_origin = (self.url.text(), self.token.text())
             self.last_activity = time.monotonic()
             self.login_result = None
-            name = f"{self.operator.first_name} {self.operator.last_name}"
+            name = self.operator.first_name
             self.operator_label.setText(self.operator_label.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 260))
             self.operator_label.setToolTip(name)
             self.menu_operator_label.setText(self.operator_label.text())
@@ -1071,7 +1123,7 @@ class MainWindow(QMainWindow):
         if (
             self.worker is not None or self.items or self.pending_cash_sale is not None
             or self.layaway_state["pending"] is not None or self.layaway_state["active"] is not None
-            or self.till_mode != "sale"
+            or self.till_mode == "payment"
         ):
             message = "Complete, void or hold the current transaction and resolve any recovery before logging out."
             self.status.setText(message)
@@ -1122,7 +1174,7 @@ class MainWindow(QMainWindow):
 
     def set_till_mode(self, mode):
         self.till_mode = mode
-        self.program_label.setText("Till - PAYMENT" if mode == "payment" else "Till - SALE")
+        self.program_label.setText({"choose": "Till", "sale": "Till - SALE", "payment": "Till - PAYMENT"}[mode])
         self.keypad.set_target(self.barcode)
         self.set_busy(self.worker is not None)
         self.update_discount_buttons()
@@ -1130,29 +1182,46 @@ class MainWindow(QMainWindow):
 
     def update_action_buttons(self, busy):
         sale = self.till_mode == "sale"
+        choosing = self.till_mode == "choose"
         labels = (
+            ("SALE", "REFUND", "", "", "VOID", "", "", "") if choosing else
             ("MANAGER", "PLU ENQ", "PAYMENT", "BAG +1", "VOID", "COACH\nDISCOUNT", "NHS/PIC\nDISCOUNT", "QUANTITY")
             if sale else ("CARD", "CREDIT NOTE", "", "CASH", "REJECT", "", "VOUCHER", "")
         )
-        colours = ("#c0c0c0", "#ffff80", "#90ee90", "white", "#ff8080", "#ffbf70", "#ffb6c1", "#e0ffff")
+        colours = (
+            ("#9acd32", "#add8e6", "white", "white", "#ff0000", "white", "white", "white")
+            if choosing else
+            ("#808080", "#ffff00", "#90ee90", "white", "#ff0000", "#ffa500", "#ffc0cb", "white")
+            if sale else
+            ("#add8e6", "#ffff00", "white", "#90ee90", "#ff0000", "white", "#ffc0cb", "white")
+        )
         for index, button in enumerate(self.action_buttons):
             button.setText(labels[index])
-            button.setStyleSheet(f"background-color: {colours[index]}; min-height: 64px;")
+            text_colour = "color: black;" if sale and index == 0 else ""
+            button.setStyleSheet(f"background-color: {colours[index]}; min-height: 68px; max-height: 68px; {text_colour}")
         available = not busy and self.pending_cash_sale is None and not self.layaway_blocked()
-        self.manager_button.setEnabled(False)
+        self.manager_button.setEnabled(choosing and available and not self.sales_state_error)
         self.plu_button.setEnabled(sale and available)
         self.cash_button.setEnabled(sale and available and not self.sales_state_error)
-        self.carrier_bag_button.setEnabled(available and (sale or not self.sales_state_error))
+        self.carrier_bag_button.setEnabled(available and (sale or (not choosing and not self.sales_state_error)))
         self.clear_button.setEnabled(available)
         self.coach_party_button.setEnabled(sale and available)
         self.pic_button.setEnabled(sale and available)
         self.quantity_button.setEnabled(sale and available)
+        self.plu_button.setToolTip("Cash refunds are not available yet." if choosing else "")
         self.quantity.setEnabled(sale and available)
         self.keypad.setEnabled(sale and available)
         self.button.setEnabled(sale and available)
         self.barcode.blocked = not sale or not available
         for button in (self.coach_party_button, self.pic_button):
             button.setCheckable(sale)
+
+    def start_sale(self):
+        if self.till_mode != "choose" or not self.manager_button.isEnabled():
+            return
+        self.pages.setCurrentIndex(0)
+        self.set_till_mode("sale")
+        self.status.setText("Scan or enter a barcode.")
 
     def payment_options(self):
         if not self.items:
@@ -1183,7 +1252,9 @@ class MainWindow(QMainWindow):
             self.add_carrier_bag()
 
     def void_or_reject(self):
-        if self.till_mode == "payment":
+        if self.till_mode == "choose":
+            self.show_menu()
+        elif self.till_mode == "payment":
             self.set_till_mode("sale")
             self.status.setText("Payment selection cancelled. Basket retained; no cash taken.")
         elif self.layaway_state["active"] is not None:
@@ -1247,6 +1318,7 @@ class MainWindow(QMainWindow):
             if self.pending_cash_sale is not None or self.sales_state_error:
                 return
             if state["active"] is not None:
+                self.set_till_mode("sale")
                 self.show_quote(saved_quote(state["active"]["quote"]))
                 self.status.setText(
                     f"Recalled layaway {state['active']['layaway']['number']} restored. "
@@ -1393,6 +1465,7 @@ class MainWindow(QMainWindow):
             self.print_layaway()
         elif action == "recall":
             current = saved_quote(self.layaway_state["active"]["quote"])
+            self.set_till_mode("sale")
             self.show_quote(current)
             previous = self.last_layaway.quote
             changes = quote_changes(previous, current)
@@ -1473,6 +1546,7 @@ class MainWindow(QMainWindow):
             self.last_receipt = self.sale_store.load_receipt()
             if self.pending_cash_sale is not None:
                 pending = self.pending_cash_sale
+                self.set_till_mode("sale")
                 self.show_quote(parse_basket_quote(
                     pending["quote"], pending["payload"]["items"],
                     discount=pending["payload"].get("discount"),
@@ -1683,7 +1757,10 @@ class MainWindow(QMainWindow):
         dialog = QDialog(self)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.setWindowTitle(title)
-        layout = QVBoxLayout(dialog)
+        root = QVBoxLayout(dialog)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.addWidget(screen_header(title)[0])
+        layout = screen_panel(root)
         logo_warning = store.get("receipt_logo_error")
         try:
             image = logo_image(store.get("receipt_logo"))
@@ -1716,6 +1793,13 @@ class MainWindow(QMainWindow):
         scroll.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
         scroll.setWidget(paper)
         layout.addWidget(scroll)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        close = QPushButton("CLOSE")
+        set_button_colour(close, "#ffff00")
+        close.clicked.connect(dialog.close)
+        action_row(actions, (close,))
+        layout.addLayout(actions)
         if image is not None:
             logo = QLabel()
             pixmap = QPixmap.fromImage(image)
@@ -1884,9 +1968,11 @@ class MainWindow(QMainWindow):
         self.total.setText("Total: £0.00")
         self.total_items.setText("Items: 0")
         self.quantity.setText("1")
+        self.barcode.clear()
+        self.scan_notice.hide()
         self.change_due.hide()
-        self.set_till_mode("sale")
-        self.status.setText("Basket cleared.")
+        self.set_till_mode("choose")
+        self.status.setText("Basket cleared. Select SALE. Cash refunds are not available yet.")
         self.barcode.setFocus()
 
     def start_quote(self, items, *, discount=None, checkout=False):
@@ -2024,7 +2110,7 @@ class MainWindow(QMainWindow):
             self.checkout_button,
         ):
             widget.setEnabled(not busy and self.pending_cash_sale is None and not self.layaway_blocked())
-        for widget in (self.url, self.token, self.save_connection_button, self.forget_connection_button):
+        for widget in (self.url, self.token):
             widget.setEnabled(not busy)
         available = not busy and self.pending_cash_sale is None and not self.sales_state_error and not self.layaway_blocked()
         self.cash_button.setEnabled(available)
@@ -2079,15 +2165,25 @@ class MainWindow(QMainWindow):
             self.status.setText("Save recalled basket recovery data with Recover layaway before closing.")
             event.ignore()
             return
+        if self.idle_dialog is not None:
+            if self.idle_dialog.worker is not None:
+                self.idle_dialog.status.setText("Wait for the current operation to finish before closing.")
+                event.ignore()
+                return
+            self.idle_dialog.reject()
         super().closeEvent(event)
 
 
 def main():
     windowed = "--windowed" in sys.argv[1:]
-    qt_args = [sys.argv[0], *(arg for arg in sys.argv[1:] if arg != "--windowed")]
+    setup = "--setup" in sys.argv[1:]
+    qt_args = [sys.argv[0], *(arg for arg in sys.argv[1:] if arg not in ("--windowed", "--setup"))]
     app = QApplication(qt_args)
     app.setApplicationVersion(__version__)
     window = MainWindow()
+    if setup:
+        window.login_setup()
+        return 0
     if windowed:
         window.show()
     else:

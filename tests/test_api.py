@@ -42,6 +42,15 @@ class LookupTests(unittest.TestCase):
     def lookup(self):
         return lookup_barcode("https://store.example", "till.token", "000123")
 
+    @patch("millstores_epos.api.requests.get")
+    def test_lookup_preserves_and_validates_minimum_age(self, get):
+        get.return_value = Response(content=json.dumps({**PRODUCT, "age_restricted": True, "minimum_age": 16}).encode())
+        self.assertEqual(self.lookup().minimum_age, 16)
+        for value in (True, 0, "18", 121):
+            get.return_value = Response(content=json.dumps({**PRODUCT, "age_restricted": True, "minimum_age": value}).encode())
+            with self.subTest(value=value), self.assertRaises(LookupError):
+                self.lookup()
+
     @patch("millstores_epos.api.requests.post")
     def test_badge_login_posts_to_store_and_validates_staff_response(self, post):
         data = {"id": 42, "employee_number": "0001", "first_name": "Alex", "last_name": "Smith", "user_level": 3}

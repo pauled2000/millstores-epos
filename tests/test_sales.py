@@ -41,6 +41,17 @@ class CashSaleTests(unittest.TestCase):
         self.pending = pending_sale("https://store.example", "till.token", cash_quote(), ["10.00", "5.00"], False)
         self.result = completed_sale(self.pending)
 
+    def test_pending_sale_preserves_minimum_age(self):
+        line = BasketLine("000123", 1, "Product", Decimal("12.50"), Decimal("12.50"), "Brand", True, 18)
+        quote = BasketQuote([line], Decimal("12.50"), Decimal("12.50"), [])
+        pending = pending_sale("https://store.example", "till.token", quote, ["15.00"], True)
+        self.assertEqual(pending["payload"]["expected_minimum_ages"], {"000123": 18})
+        self.assertEqual(pending["quote"]["items"][0]["minimum_age"], 18)
+        with tempfile.TemporaryDirectory() as directory:
+            store = SaleStore(Path(directory))
+            store.save_pending(pending)
+            self.assertEqual(store.load_pending(), pending)
+
     @patch("millstores_epos.api.requests.post")
     def test_cash_sale_sends_amounts_not_client_prices_and_validates_change(self, post):
         post.return_value = Response(content=json.dumps(self.result).encode())

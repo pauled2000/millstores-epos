@@ -1582,9 +1582,16 @@ class MainWindow(QMainWindow):
             return
         age_verified = False
         if any(item.age_restricted for item in self.checkout_quote.items):
+            ages = sorted({item.minimum_age for item in self.checkout_quote.items if item.minimum_age is not None})
+            unknown = any(item.age_restricted and item.minimum_age is None for item in self.checkout_quote.items)
+            details = ""
+            if ages:
+                details += "Minimum ages: " + ", ".join(f"{age}+" for age in ages) + ".\n"
+            if unknown:
+                details += "Some items have no minimum age recorded; check their requirements.\n"
             answer = QMessageBox.question(
                 self, "Age-restricted items",
-                "Have you completed the required age check for all age-restricted items?",
+                details + "Have you completed the required age check for all age-restricted items?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
                 QMessageBox.StandardButton.Cancel,
             )

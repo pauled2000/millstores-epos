@@ -13,6 +13,11 @@ this stage on the test server before live use. Background central
 sales upload is implemented by the store app, not by EPOS; confirm that the
 compatible store and central versions are deployed.
 
+For products with a known minimum age, the cash confirmation displays the
+required ages and the sale is rejected if the restriction changes after review.
+Update the store before updating EPOS. Older tills cannot sell products with
+known minimum ages against the updated store; restart them using the launcher.
+
 ## Touch till interface (0.4.0)
 
 The app starts full-screen for a **1024 x 768** or **1920 x 1080**, **100%

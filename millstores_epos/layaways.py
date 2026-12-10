@@ -246,8 +246,8 @@ def quote_changes(previous: BasketQuote, current: BasketQuote) -> list[str]:
         label = f"{new.barcode} {new.description}"
         if old.unit_price != new.unit_price:
             changes.append(f"{label}: £{old.unit_price:.2f} -> £{new.unit_price:.2f} each")
-        if (old.description, old.concession_name, old.age_restricted) != (
-            new.description, new.concession_name, new.age_restricted,
+        if (old.description, old.concession_name, old.age_restricted, old.minimum_age) != (
+            new.description, new.concession_name, new.age_restricted, new.minimum_age,
         ):
             changes.append(f"{label}: product details/age-check requirement changed")
     if previous.promotions != current.promotions:

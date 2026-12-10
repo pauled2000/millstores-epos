@@ -32,7 +32,8 @@ def quote_data(quote: BasketQuote) -> dict:
         "items": [
             {"barcode": line.barcode, "quantity": line.quantity, "description": line.description,
              "unit_price": f"{line.unit_price:.2f}", "line_total": f"{line.line_total:.2f}",
-             "concession_name": line.concession_name, "age_restricted": line.age_restricted}
+             "concession_name": line.concession_name, "age_restricted": line.age_restricted,
+             **({"minimum_age": line.minimum_age} if line.minimum_age is not None else {})}
             for line in quote.items
         ],
         "subtotal": f"{quote.subtotal:.2f}", "total": f"{quote.total:.2f}",
@@ -58,6 +59,9 @@ def pending_sale(base_url: str, token: str, quote: BasketQuote, payments: list[s
     }
     if quote.till_discount is not None:
         payload["discount"] = quote.till_discount.mode
+    expected_ages = {item.barcode: item.minimum_age for item in quote.items if item.minimum_age is not None}
+    if expected_ages:
+        payload["expected_minimum_ages"] = expected_ages
     return {
         "store_url": store_url(base_url), "till_key": validate_token(token).split(".", 1)[0],
         "payload": payload, "quote": quote_data(quote),
@@ -129,7 +133,7 @@ def validate_pending(data: object) -> dict:
         payload = data["payload"]
         required = {"request_id", "items", "expected_total", "cash_payments", "age_verified"}
         if (
-            not required <= set(payload) or set(payload) - required - {"discount", "layaway"}
+            not required <= set(payload) or set(payload) - required - {"discount", "layaway", "expected_minimum_ages"}
             or not isinstance(payload["request_id"], str)
             or not isinstance(payload["expected_total"], str)
         ):
@@ -138,6 +142,9 @@ def validate_pending(data: object) -> dict:
         if "layaway" in payload:
             validate_layaway_reference(payload["layaway"])
         quote = parse_basket_quote(data["quote"], payload["items"], discount=payload.get("discount"))
+        expected_ages = {item.barcode: item.minimum_age for item in quote.items if item.minimum_age is not None}
+        if payload.get("expected_minimum_ages", {}) != expected_ages:
+            raise ValueError
         if (
             not quote.items or type(payload["age_verified"]) is not bool
             or not isinstance(payload["cash_payments"], list) or len(payload["cash_payments"]) > 100

@@ -24,6 +24,7 @@ class SaleRejected(LookupError):
             "price_changed": "Prices changed. Return any received cash and review checkout again.",
             "insufficient_cash": "Cash received is less than the sale total.",
             "age_verification_required": "The store requires an age check for this basket.",
+            "age_restriction_changed": "Age restrictions changed. Return any received cash and review checkout again.",
         }
         super().__init__(messages.get(code, f"The store rejected the cash sale ({code}). Contact admin."))
         self.code = code
@@ -59,6 +60,7 @@ class Product:
     reference: str
     age_restricted: bool
     concession_name: str
+    minimum_age: int | None = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +108,7 @@ class BasketLine:
     line_total: Decimal
     concession_name: str
     age_restricted: bool
+    minimum_age: int | None = None
 
 
 @dataclass(frozen=True)
@@ -165,13 +168,20 @@ def validate_token(token: str) -> str:
     return token
 
 
+def valid_minimum_age(data: dict) -> bool:
+    age = data.get("minimum_age")
+    return age is None or (
+        type(age) is int and 1 <= age <= 120 and data.get("age_restricted") is True
+    )
+
+
 def parse_product(data: object, barcode: str) -> Product:
     if not isinstance(data, dict):
         raise LookupError("The store returned an invalid product.")
     for field in ("barcode", "description", "selling_price", "reference", "concession_name"):
         if not isinstance(data.get(field), str):
             raise LookupError("The store returned an invalid product.")
-    if data["barcode"] != barcode or type(data.get("age_restricted")) is not bool:
+    if data["barcode"] != barcode or type(data.get("age_restricted")) is not bool or not valid_minimum_age(data):
         raise LookupError("The store returned an invalid product.")
     try:
         price = Decimal(data["selling_price"])
@@ -186,6 +196,7 @@ def parse_product(data: object, barcode: str) -> Product:
         reference=data["reference"],
         age_restricted=data["age_restricted"],
         concession_name=data["concession_name"],
+        minimum_age=data.get("minimum_age"),
     )
 
 
@@ -444,6 +455,7 @@ def parse_basket_quote(data: object, items: list[dict], *, discount: str | None 
                     "description", "concession_name", "unit_price", "line_total",
                 ))
                 or type(line.get("age_restricted")) is not bool
+                or not valid_minimum_age(line)
             ):
                 raise ValueError
             price = Decimal(line["unit_price"])
@@ -456,7 +468,7 @@ def parse_basket_quote(data: object, items: list[dict], *, discount: str | None 
                 raise ValueError
             lines.append(BasketLine(
                 line["barcode"], line["quantity"], line["description"], price,
-                line_total, line["concession_name"], line["age_restricted"],
+                line_total, line["concession_name"], line["age_restricted"], line.get("minimum_age"),
             ))
         subtotal = Decimal(data["subtotal"])
         total = Decimal(data["total"])
